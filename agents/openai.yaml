@@ -1,0 +1,4 @@
+interface:
+  display_name: "File Organize"
+  short_description: "Low-freedom project path governance"
+  default_prompt: "Use $file-organize to allocate a purpose/attempt/revision slot path, generate the manifest with fileorg, and attach taskmaster truth artifacts when applicable."

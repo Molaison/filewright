@@ -1,0 +1,1156 @@
+#!/usr/bin/env python3
+"""Low-freedom project file organization CLI.
+
+The CLI owns project path allocation and manifest generation for the
+file-organize skill. Agents should request paths from this CLI instead of
+hand-writing managed directory names.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import re
+import shutil
+import sys
+import tempfile
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
+
+
+SCHEMA_NAME = "organize.schema"
+SCHEMA_VERSION = 2
+MANIFEST_VERSION = 1
+
+SLOT_DIRS: dict[str, str] = {
+    "inputs": "inputs",
+    "config": "config",
+    "runs": "runs",
+    "analysis": "analysis",
+    "logs": "logs",
+    "scratch": "scratch",
+    "publish": "publish",
+}
+LEGACY_V1_KIND_DIRS: dict[str, str] = {
+    "analysis": "analysis",
+    "config": "config",
+    "input": "inputs",
+    "inputs": "inputs",
+    "log": "logs",
+    "logs": "logs",
+    "publish": "publish",
+    "run": "runs",
+    "runs": "runs",
+    "scratch": "scratch",
+}
+
+WORK_ROOT = "work"
+ARCHIVE_ROOT = "archive/fileorg"
+
+BASE_SLUG_RE = re.compile(r"^[a-z][a-z0-9_-]*$")
+PURPOSE_ID_RE = re.compile(r"^\d{3}_[a-z][a-z0-9_-]*$")
+ATTEMPT_REVISION_ID_RE = re.compile(r"^\d{2}_[a-z][a-z0-9_-]*$")
+
+REVISION_TYPES = {"trial", "debug", "fix", "aggregate", "publish", "adopt"}
+PURPOSE_STATUSES = {"active", "accepted", "abandoned", "published", "archived"}
+ATTEMPT_STATUSES = {"active", "accepted", "abandoned", "superseded", "archived"}
+REVISION_STATUSES = {
+    "planned",
+    "running",
+    "failed",
+    "debug",
+    "accepted",
+    "superseded",
+    "abandoned",
+    "archived",
+}
+
+AGENTS_START = "<!-- file-organize:start -->"
+AGENTS_END = "<!-- file-organize:end -->"
+AGENTS_NOTICE = (
+    "This project uses the file-organize skill. Do not hand-create managed "
+    "paths under inputs/, config/, runs/, analysis/, logs/, scratch/, "
+    "publish/, or work/. Use the bundled fileorg CLI to create purpose -> "
+    "attempt -> revision entities and to request slot paths. manifest.json "
+    "files are CLI-generated only. Couple multi-step work to taskmaster by "
+    "attaching the relevant .codex-tasks directory to the active revision."
+)
+
+FORBIDDEN_ROOTS = {
+    "benchmark_outputs",
+    "outputs",
+    "clean_results",
+    "manifests",
+    "tmp",
+}
+
+ALLOWED_UNMANAGED_ROOTS = {
+    ".beads",
+    ".codex",
+    ".codex-tasks",
+    ".git",
+    ".github",
+    ".pytest_cache",
+    "AGENTS.md",
+    "README.md",
+    "archive",
+    "data",
+    "docs",
+    "organize.schema",
+    "scripts",
+    "tests",
+}
+
+
+class FileorgError(Exception):
+    """Visible CLI error."""
+
+
+def now() -> str:
+    return datetime.now(timezone.utc).replace(microsecond=0).isoformat()
+
+
+def fail(message: str) -> None:
+    raise FileorgError(message)
+
+
+def resolve_root(root: str) -> Path:
+    return Path(root).expanduser().resolve()
+
+
+def schema_path(root: Path) -> Path:
+    return root / SCHEMA_NAME
+
+
+def validate_base_slug(label: str, value: str) -> None:
+    if re.match(r"^\d+[_-]", value):
+        fail(
+            f"{label} must not include a numeric prefix; got {value!r}. "
+            "Let fileorg allocate numbering."
+        )
+    if not BASE_SLUG_RE.fullmatch(value):
+        fail(
+            f"{label} must match {BASE_SLUG_RE.pattern}; got {value!r}. "
+            "Use lower-case ASCII letters, digits, '_' or '-'."
+        )
+
+
+def validate_purpose_id(value: str) -> None:
+    if not PURPOSE_ID_RE.fullmatch(value):
+        fail(f"purpose id must look like 001_slug; got {value!r}.")
+
+
+def validate_attempt_or_revision_id(label: str, value: str) -> None:
+    if not ATTEMPT_REVISION_ID_RE.fullmatch(value):
+        fail(f"{label} id must look like 01_slug; got {value!r}.")
+
+
+def empty_schema(root: Path) -> dict[str, Any]:
+    return {
+        "schema_version": SCHEMA_VERSION,
+        "project_root": str(root),
+        "model": ["purpose", "attempt", "revision", "slot"],
+        "slots": SLOT_DIRS,
+        "work_root": WORK_ROOT,
+        "archive_root": ARCHIVE_ROOT,
+        "agents_notice": AGENTS_NOTICE,
+        "policies": {
+            "path_allocation": "All managed paths are allocated by fileorg CLI.",
+            "manifest": "manifest.json files are generated only by fileorg CLI.",
+            "numbering": "purpose, attempt, and revision numeric prefixes are assigned by fileorg CLI.",
+            "no_fallback": "If no purpose/attempt/revision exists, stop and create one; do not create misc/tmp outputs.",
+            "taskmaster": "For multi-step work, attach the .codex-tasks task directory to the active revision.",
+        },
+        "legacy_roots": {},
+        "purposes": {},
+        "attempts": {},
+        "revisions": {},
+        "operations": [],
+    }
+
+
+def atomic_write_json(path: Path, data: dict[str, Any]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    encoded = json.dumps(data, indent=2, sort_keys=True) + "\n"
+    with tempfile.NamedTemporaryFile(
+        "w", encoding="utf-8", dir=str(path.parent), delete=False
+    ) as handle:
+        handle.write(encoded)
+        temp_name = handle.name
+    Path(temp_name).replace(path)
+
+
+def read_raw_json(path: Path) -> dict[str, Any]:
+    try:
+        with path.open("r", encoding="utf-8") as handle:
+            data = json.load(handle)
+    except json.JSONDecodeError as exc:
+        fail(
+            f"{path} is not JSON ({exc}). If this is a legacy text map, run "
+            "`fileorg init --replace-legacy-text-schema` after reviewing it."
+        )
+    if not isinstance(data, dict):
+        fail(f"{path} must contain a JSON object.")
+    return data
+
+
+def read_schema(root: Path) -> dict[str, Any]:
+    path = schema_path(root)
+    if not path.exists():
+        fail(f"{SCHEMA_NAME} is missing. Run `fileorg --root {root} init` first.")
+    data = read_raw_json(path)
+    version = data.get("schema_version")
+    if version != SCHEMA_VERSION:
+        fail(
+            f"Unsupported schema_version {version!r}; expected {SCHEMA_VERSION}. "
+            "Use a migration/adopt workflow instead of editing paths by hand."
+        )
+    if data.get("slots") != SLOT_DIRS:
+        fail("organize.schema slots do not match this fileorg version.")
+    return data
+
+
+def read_legacy_v1_schema(root: Path) -> dict[str, Any]:
+    path = schema_path(root)
+    if not path.exists():
+        fail(f"{SCHEMA_NAME} is missing. Run `fileorg --root {root} init` first.")
+    data = read_raw_json(path)
+    if data.get("schema_version") != 1:
+        fail("legacy v1 command can only operate on schema_version 1 projects.")
+    if not isinstance(data.get("entities"), dict):
+        fail("legacy v1 organize.schema is missing an entities object.")
+    if not isinstance(data.get("operations"), list):
+        fail("legacy v1 organize.schema is missing an operations list.")
+    return data
+
+
+def legacy_v1_operation_id(data: dict[str, Any]) -> str:
+    max_id = 0
+    for op in data.get("operations", []):
+        value = str(op.get("id", ""))
+        match = re.fullmatch(r"op-(\d+)", value)
+        if match:
+            max_id = max(max_id, int(match.group(1)))
+    return f"op-{max_id + 1:06d}"
+
+
+def legacy_v1_entity_id(kind: str, epic: str, task: str, revision: str) -> str:
+    return f"{kind}:{epic}/{task}/{revision}"
+
+
+def legacy_v1_path(kind: str, epic: str, task: str, revision: str) -> str:
+    root_name = LEGACY_V1_KIND_DIRS.get(kind)
+    if root_name is None:
+        fail(
+            f"legacy kind must be one of {', '.join(sorted(LEGACY_V1_KIND_DIRS))}; "
+            f"got {kind!r}."
+        )
+    return str(Path(root_name) / epic / task / revision)
+
+
+def legacy_v1_validate_token(label: str, value: str) -> None:
+    if "/" in value or value in {"", ".", ".."}:
+        fail(f"{label} must be a single path token; got {value!r}.")
+
+
+def write_schema(root: Path, data: dict[str, Any]) -> None:
+    root.mkdir(parents=True, exist_ok=True)
+    data["project_root"] = str(root)
+    data["schema_version"] = SCHEMA_VERSION
+    data["slots"] = SLOT_DIRS
+    data["work_root"] = WORK_ROOT
+    data["archive_root"] = ARCHIVE_ROOT
+    data["agents_notice"] = AGENTS_NOTICE
+    atomic_write_json(schema_path(root), data)
+
+
+def operation_id(data: dict[str, Any]) -> str:
+    return f"op-{len(data['operations']) + 1:06d}"
+
+
+def add_operation(data: dict[str, Any], op: str, **details: Any) -> str:
+    op_id = operation_id(data)
+    record = {"id": op_id, "timestamp": now(), "operation": op}
+    record.update(details)
+    data["operations"].append(record)
+    return op_id
+
+
+def write_agents_notice(root: Path) -> None:
+    path = root / "AGENTS.md"
+    block = f"{AGENTS_START}\n{AGENTS_NOTICE}\n{AGENTS_END}\n"
+    if path.exists():
+        text = path.read_text(encoding="utf-8")
+        pattern = re.compile(
+            re.escape(AGENTS_START) + r".*?" + re.escape(AGENTS_END) + r"\n?",
+            re.DOTALL,
+        )
+        if pattern.search(text):
+            updated = pattern.sub(block, text)
+        else:
+            updated = text.rstrip() + "\n\n" + block
+    else:
+        updated = "# Project Agent Instructions\n\n" + block
+    path.write_text(updated, encoding="utf-8")
+
+
+def ensure_relative_to_root(root: Path, path: Path) -> Path:
+    resolved = path.expanduser().resolve()
+    try:
+        return resolved.relative_to(root)
+    except ValueError:
+        fail(f"Path {resolved} is outside project root {root}.")
+
+
+def next_number(existing: list[dict[str, Any]], width: int) -> int:
+    used: set[int] = set()
+    for record in existing:
+        number = record.get("number")
+        if isinstance(number, int):
+            used.add(number)
+    candidate = 1
+    while candidate in used:
+        candidate += 1
+    if candidate >= 10**width:
+        fail(f"No {width}-digit identifiers remain.")
+    return candidate
+
+
+def purpose_id(number: int, slug: str) -> str:
+    return f"{number:03d}_{slug}"
+
+
+def attempt_or_revision_id(number: int, slug: str) -> str:
+    return f"{number:02d}_{slug}"
+
+
+def split_attempt_ref(ref: str) -> tuple[str, str]:
+    parts = ref.strip("/").split("/")
+    if len(parts) != 2:
+        fail(f"attempt ref must be <purpose>/<attempt>; got {ref!r}.")
+    validate_purpose_id(parts[0])
+    validate_attempt_or_revision_id("attempt", parts[1])
+    return parts[0], parts[1]
+
+
+def split_revision_ref(ref: str) -> tuple[str, str, str]:
+    parts = ref.strip("/").split("/")
+    if len(parts) != 3:
+        fail(f"revision ref must be <purpose>/<attempt>/<revision>; got {ref!r}.")
+    validate_purpose_id(parts[0])
+    validate_attempt_or_revision_id("attempt", parts[1])
+    validate_attempt_or_revision_id("revision", parts[2])
+    return parts[0], parts[1], parts[2]
+
+
+def attempt_id(purpose: str, attempt: str) -> str:
+    return f"{purpose}/{attempt}"
+
+
+def revision_id(purpose: str, attempt: str, revision: str) -> str:
+    return f"{purpose}/{attempt}/{revision}"
+
+
+def get_purpose(data: dict[str, Any], purpose: str) -> dict[str, Any]:
+    record = data["purposes"].get(purpose)
+    if record is None:
+        fail(f"Unknown purpose: {purpose}")
+    return record
+
+
+def get_attempt(data: dict[str, Any], purpose: str, attempt: str) -> dict[str, Any]:
+    get_purpose(data, purpose)
+    aid = attempt_id(purpose, attempt)
+    record = data["attempts"].get(aid)
+    if record is None:
+        fail(f"Unknown attempt: {aid}")
+    return record
+
+
+def get_revision(data: dict[str, Any], purpose: str, attempt: str, revision: str) -> dict[str, Any]:
+    get_attempt(data, purpose, attempt)
+    rid = revision_id(purpose, attempt, revision)
+    record = data["revisions"].get(rid)
+    if record is None:
+        fail(f"Unknown revision: {rid}")
+    return record
+
+
+def slot_relpath(slot: str, purpose: str, attempt: str, revision: str) -> str:
+    return str(Path(SLOT_DIRS[slot]) / purpose / attempt / revision)
+
+
+def work_relpath(purpose: str, attempt: str, revision: str) -> str:
+    return str(Path(WORK_ROOT) / purpose / attempt / revision)
+
+
+def relative_symlink_target(link_path: Path, target_path: Path) -> str:
+    return os.path.relpath(str(target_path), start=str(link_path.parent))
+
+
+def symlink_points_to(link_path: Path, target_path: Path) -> bool:
+    if not link_path.is_symlink():
+        return False
+    current = os.readlink(link_path)
+    current_abs = (link_path.parent / current).resolve()
+    return current_abs == target_path.resolve()
+
+
+def taskmaster_truth_files(root: Path, task_dir_rel: str) -> list[str]:
+    task_dir = root / task_dir_rel
+    names = [
+        "SPEC.md",
+        "EPIC.md",
+        "TODO.csv",
+        "SUBTASKS.csv",
+        "PROGRESS.md",
+        "batch/BATCH.md",
+        "batch/workers-input.csv",
+        "batch/workers-output.csv",
+    ]
+    return [name for name in names if (task_dir / name).exists()]
+
+
+def build_manifest(root: Path, data: dict[str, Any], revision: dict[str, Any]) -> dict[str, Any]:
+    purpose = data["purposes"][revision["purpose"]]
+    attempt = data["attempts"][revision["attempt_id"]]
+    slots = {
+        slot: {
+            "path": rel,
+            "absolute_path": str(root / rel),
+        }
+        for slot, rel in revision["slots"].items()
+    }
+    return {
+        "manifest_schema_version": MANIFEST_VERSION,
+        "generated_by": "fileorg",
+        "generated_at": now(),
+        "project_root": str(root),
+        "entity_id": revision["id"],
+        "purpose": {
+            "id": purpose["id"],
+            "title": purpose["title"],
+            "status": purpose["status"],
+        },
+        "attempt": {
+            "id": attempt["id"],
+            "hypothesis": attempt["hypothesis"],
+            "status": attempt["status"],
+        },
+        "revision": {
+            "id": revision["id"],
+            "type": revision["type"],
+            "status": revision["status"],
+            "reason": revision["reason"],
+        },
+        "slots": slots,
+        "work_path": revision["work_path"],
+        "parents": revision.get("parents", []),
+        "adopted": revision.get("adopted", []),
+        "taskmaster": revision.get("taskmaster"),
+    }
+
+
+def write_revision_readme(root: Path, revision: dict[str, Any]) -> None:
+    path = root / revision["work_path"] / "README.md"
+    text = (
+        f"# {revision['id']}\n\n"
+        "This work view is generated by `fileorg`. Do not hand-edit "
+        "`manifest.json`; regenerate it with `fileorg materialize`.\n\n"
+        "Slot links:\n"
+        + "".join(f"- `{slot}` -> `{rel}`\n" for slot, rel in revision["slots"].items())
+    )
+    path.write_text(text, encoding="utf-8")
+
+
+def materialize_revision(root: Path, data: dict[str, Any], revision: dict[str, Any]) -> None:
+    work_dir = root / revision["work_path"]
+    work_dir.mkdir(parents=True, exist_ok=True)
+    for slot, rel in revision["slots"].items():
+        target = root / rel
+        target.mkdir(parents=True, exist_ok=True)
+        link = work_dir / slot
+        expected = relative_symlink_target(link, target)
+        if link.exists() or link.is_symlink():
+            if not symlink_points_to(link, target):
+                fail(
+                    f"Work view link {link} already exists and does not point to {target}."
+                )
+            continue
+        link.symlink_to(expected)
+    manifest = build_manifest(root, data, revision)
+    atomic_write_json(work_dir / "manifest.json", manifest)
+    write_revision_readme(root, revision)
+
+
+def cmd_init(args: argparse.Namespace) -> int:
+    root = resolve_root(args.root)
+    root.mkdir(parents=True, exist_ok=True)
+    path = schema_path(root)
+    if path.exists():
+        try:
+            data = read_raw_json(path)
+        except FileorgError:
+            if not args.replace_legacy_text_schema:
+                raise
+            archive_dir = root / ARCHIVE_ROOT
+            archive_dir.mkdir(parents=True, exist_ok=True)
+            stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+            archived = archive_dir / f"{stamp}__legacy_text__organize.schema"
+            shutil.move(str(path), str(archived))
+            data = empty_schema(root)
+            add_operation(
+                data,
+                "init_replace_legacy_text_schema",
+                archived_schema=str(archived.relative_to(root)),
+            )
+        else:
+            version = data.get("schema_version")
+            if version != SCHEMA_VERSION:
+                fail(
+                    f"Existing {SCHEMA_NAME} has schema_version {version!r}; "
+                    f"expected {SCHEMA_VERSION}. Use a deliberate migration/adopt workflow."
+                )
+            data["project_root"] = str(root)
+            data["agents_notice"] = AGENTS_NOTICE
+            add_operation(data, "init", root=str(root))
+    else:
+        data = empty_schema(root)
+        add_operation(data, "init", root=str(root))
+    write_schema(root, data)
+    write_agents_notice(root)
+    print(str(root))
+    return 0
+
+
+def cmd_purpose_create(args: argparse.Namespace) -> int:
+    root = resolve_root(args.root)
+    validate_base_slug("purpose slug", args.slug)
+    data = read_schema(root)
+    number = next_number(list(data["purposes"].values()), 3)
+    pid = purpose_id(number, args.slug)
+    record = {
+        "id": pid,
+        "number": number,
+        "slug": args.slug,
+        "title": args.title,
+        "description": args.description or "",
+        "status": "active",
+        "created_at": now(),
+        "updated_at": now(),
+        "attempt_ids": [],
+    }
+    data["purposes"][pid] = record
+    add_operation(data, "purpose_create", purpose=pid)
+    write_schema(root, data)
+    print(pid)
+    return 0
+
+
+def cmd_purpose_list(args: argparse.Namespace) -> int:
+    root = resolve_root(args.root)
+    data = read_schema(root)
+    for pid in sorted(data["purposes"]):
+        record = data["purposes"][pid]
+        print(f"{pid}\t{record['status']}\t{record['title']}")
+    return 0
+
+
+def cmd_attempt_create(args: argparse.Namespace) -> int:
+    root = resolve_root(args.root)
+    validate_base_slug("attempt slug", args.slug)
+    data = read_schema(root)
+    purpose = get_purpose(data, args.purpose)
+    existing = [data["attempts"][aid] for aid in purpose.get("attempt_ids", [])]
+    number = next_number(existing, 2)
+    attempt = attempt_or_revision_id(number, args.slug)
+    aid = attempt_id(args.purpose, attempt)
+    record = {
+        "id": aid,
+        "purpose": args.purpose,
+        "number": number,
+        "slug": args.slug,
+        "hypothesis": args.hypothesis,
+        "status": "active",
+        "created_at": now(),
+        "updated_at": now(),
+        "revision_ids": [],
+    }
+    data["attempts"][aid] = record
+    purpose["attempt_ids"].append(aid)
+    purpose["updated_at"] = now()
+    add_operation(data, "attempt_create", purpose=args.purpose, attempt=aid)
+    write_schema(root, data)
+    print(aid)
+    return 0
+
+
+def cmd_attempt_list(args: argparse.Namespace) -> int:
+    root = resolve_root(args.root)
+    data = read_schema(root)
+    get_purpose(data, args.purpose)
+    for aid in sorted(data["attempts"]):
+        record = data["attempts"][aid]
+        if record["purpose"] == args.purpose:
+            print(f"{aid}\t{record['status']}\t{record['hypothesis']}")
+    return 0
+
+
+def cmd_revision_create(args: argparse.Namespace) -> int:
+    root = resolve_root(args.root)
+    validate_base_slug("revision slug", args.slug)
+    if args.type not in REVISION_TYPES:
+        fail(f"revision type must be one of {', '.join(sorted(REVISION_TYPES))}.")
+    purpose, attempt = split_attempt_ref(args.attempt_ref)
+    data = read_schema(root)
+    attempt_record = get_attempt(data, purpose, attempt)
+    existing = [data["revisions"][rid] for rid in attempt_record.get("revision_ids", [])]
+    number = next_number(existing, 2)
+    revision = attempt_or_revision_id(number, args.slug)
+    rid = revision_id(purpose, attempt, revision)
+    parents = args.parent or []
+    for parent in parents:
+        split_revision_ref(parent)
+        if parent not in data["revisions"]:
+            fail(f"Unknown parent revision: {parent}")
+    slots = {slot: slot_relpath(slot, purpose, attempt, revision) for slot in SLOT_DIRS}
+    record = {
+        "id": rid,
+        "purpose": purpose,
+        "attempt": attempt,
+        "attempt_id": attempt_id(purpose, attempt),
+        "number": number,
+        "slug": args.slug,
+        "type": args.type,
+        "status": "planned",
+        "reason": args.reason,
+        "created_at": now(),
+        "updated_at": now(),
+        "slots": slots,
+        "work_path": work_relpath(purpose, attempt, revision),
+        "parents": parents,
+        "adopted": [],
+        "taskmaster": None,
+    }
+    data["revisions"][rid] = record
+    attempt_record["revision_ids"].append(rid)
+    attempt_record["updated_at"] = now()
+    add_operation(data, "revision_create", revision=rid, type=args.type)
+    materialize_revision(root, data, record)
+    write_schema(root, data)
+    print(rid)
+    return 0
+
+
+def cmd_revision_list(args: argparse.Namespace) -> int:
+    root = resolve_root(args.root)
+    purpose, attempt = split_attempt_ref(args.attempt_ref)
+    data = read_schema(root)
+    get_attempt(data, purpose, attempt)
+    prefix = f"{purpose}/{attempt}/"
+    for rid in sorted(data["revisions"]):
+        if rid.startswith(prefix):
+            record = data["revisions"][rid]
+            print(f"{rid}\t{record['status']}\t{record['type']}\t{record['reason']}")
+    return 0
+
+
+def cmd_path(args: argparse.Namespace) -> int:
+    root = resolve_root(args.root)
+    if args.slot not in SLOT_DIRS:
+        fail(f"slot must be one of {', '.join(SLOT_DIRS)}; got {args.slot!r}.")
+    purpose, attempt, revision = split_revision_ref(args.revision_ref)
+    data = read_schema(root)
+    record = get_revision(data, purpose, attempt, revision)
+    rel = record["slots"][args.slot]
+    path = root / rel
+    if not path.exists():
+        fail(f"Slot path is missing: {path}. Run `fileorg materialize {record['id']}`.")
+    print(str(path))
+    return 0
+
+
+def cmd_materialize(args: argparse.Namespace) -> int:
+    root = resolve_root(args.root)
+    purpose, attempt, revision = split_revision_ref(args.revision_ref)
+    data = read_schema(root)
+    record = get_revision(data, purpose, attempt, revision)
+    materialize_revision(root, data, record)
+    add_operation(data, "materialize", revision=record["id"])
+    write_schema(root, data)
+    print(str(root / record["work_path"]))
+    return 0
+
+
+def cmd_status(args: argparse.Namespace) -> int:
+    root = resolve_root(args.root)
+    data = read_schema(root)
+    parts = args.ref.strip("/").split("/")
+    if len(parts) == 1:
+        validate_purpose_id(parts[0])
+        record = get_purpose(data, parts[0])
+        allowed = PURPOSE_STATUSES
+        entity_type = "purpose"
+    elif len(parts) == 2:
+        purpose, attempt = split_attempt_ref(args.ref)
+        record = get_attempt(data, purpose, attempt)
+        allowed = ATTEMPT_STATUSES
+        entity_type = "attempt"
+    elif len(parts) == 3:
+        purpose, attempt, revision = split_revision_ref(args.ref)
+        record = get_revision(data, purpose, attempt, revision)
+        allowed = REVISION_STATUSES
+        entity_type = "revision"
+    else:
+        fail(f"status ref must be purpose, attempt, or revision id; got {args.ref!r}.")
+    if args.status not in allowed:
+        fail(f"Invalid {entity_type} status {args.status!r}; choose from {sorted(allowed)}.")
+    record["status"] = args.status
+    record["updated_at"] = now()
+    record.setdefault("status_history", []).append(
+        {"timestamp": now(), "status": args.status, "reason": args.reason}
+    )
+    add_operation(data, "status", entity=args.ref, status=args.status, reason=args.reason)
+    if entity_type == "revision":
+        materialize_revision(root, data, record)
+    write_schema(root, data)
+    print(args.ref)
+    return 0
+
+
+def cmd_taskmaster_attach(args: argparse.Namespace) -> int:
+    root = resolve_root(args.root)
+    purpose, attempt, revision = split_revision_ref(args.revision_ref)
+    data = read_schema(root)
+    record = get_revision(data, purpose, attempt, revision)
+    task_dir_path = root / args.task_dir if not Path(args.task_dir).is_absolute() else Path(args.task_dir)
+    task_dir_rel = str(ensure_relative_to_root(root, task_dir_path))
+    if not (root / task_dir_rel).is_dir():
+        fail(f"taskmaster task directory does not exist: {root / task_dir_rel}")
+    truth_files = taskmaster_truth_files(root, task_dir_rel)
+    if not truth_files:
+        fail(
+            f"No taskmaster truth files found under {task_dir_rel}; expected TODO.csv, SPEC.md, EPIC.md, or SUBTASKS.csv."
+        )
+    record["taskmaster"] = {
+        "task_dir": task_dir_rel,
+        "shape": args.shape,
+        "truth_files": truth_files,
+        "attached_at": now(),
+    }
+    record["updated_at"] = now()
+    add_operation(
+        data,
+        "taskmaster_attach",
+        revision=record["id"],
+        task_dir=task_dir_rel,
+        shape=args.shape,
+    )
+    materialize_revision(root, data, record)
+    write_schema(root, data)
+    print(str(root / record["work_path"] / "manifest.json"))
+    return 0
+
+
+def copy_tree_or_file(source: Path, dest: Path) -> None:
+    if source.is_dir():
+        shutil.copytree(source, dest)
+    else:
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(source, dest)
+
+
+def cmd_adopt(args: argparse.Namespace) -> int:
+    root = resolve_root(args.root)
+    if args.slot not in SLOT_DIRS:
+        fail(f"slot must be one of {', '.join(SLOT_DIRS)}; got {args.slot!r}.")
+    purpose, attempt, revision = split_revision_ref(args.revision_ref)
+    data = read_schema(root)
+    record = get_revision(data, purpose, attempt, revision)
+    source = Path(args.existing_path)
+    if not source.is_absolute():
+        source = root / source
+    source = source.expanduser().resolve()
+    if not source.exists():
+        fail(f"adopt source does not exist: {source}")
+    source_rel = str(ensure_relative_to_root(root, source))
+    name = args.name or source.name
+    validate_base_slug("adopted name", name)
+    dest = root / record["slots"][args.slot] / name
+    if dest.exists() or dest.is_symlink():
+        fail(f"adopt destination already exists: {dest}")
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    if args.mode == "link":
+        dest.symlink_to(relative_symlink_target(dest, source))
+    elif args.mode == "copy":
+        copy_tree_or_file(source, dest)
+    elif args.mode == "move":
+        shutil.move(str(source), str(dest))
+    else:
+        fail(f"adopt mode must be link, copy, or move; got {args.mode!r}.")
+    dest_rel = str(dest.relative_to(root))
+    adopted = {
+        "slot": args.slot,
+        "source": source_rel,
+        "path": dest_rel,
+        "mode": args.mode,
+        "reason": args.reason,
+        "adopted_at": now(),
+    }
+    record.setdefault("adopted", []).append(adopted)
+    record["updated_at"] = now()
+    add_operation(data, "adopt", revision=record["id"], **adopted)
+    materialize_revision(root, data, record)
+    write_schema(root, data)
+    print(str(dest))
+    return 0
+
+
+def check_agents_notice(root: Path, errors: list[str]) -> None:
+    agents = root / "AGENTS.md"
+    if not agents.exists():
+        errors.append("AGENTS.md is missing")
+        return
+    text = agents.read_text(encoding="utf-8")
+    if AGENTS_NOTICE not in text:
+        errors.append("AGENTS.md is missing the current file-organize notice")
+
+
+def expected_revision_slot_dirs(data: dict[str, Any], slot: str) -> set[str]:
+    return {record["slots"][slot] for record in data["revisions"].values()}
+
+
+def check_registered_records(root: Path, data: dict[str, Any], errors: list[str]) -> None:
+    for pid, purpose in data["purposes"].items():
+        if purpose.get("id") != pid:
+            errors.append(f"purpose key/id mismatch: {pid}")
+        if not PURPOSE_ID_RE.fullmatch(pid):
+            errors.append(f"invalid purpose id: {pid}")
+        if purpose.get("status") not in PURPOSE_STATUSES:
+            errors.append(f"invalid purpose status for {pid}: {purpose.get('status')!r}")
+    for aid, attempt in data["attempts"].items():
+        parts = aid.split("/")
+        if len(parts) != 2 or attempt.get("id") != aid:
+            errors.append(f"attempt key/id mismatch: {aid}")
+            continue
+        if parts[0] not in data["purposes"]:
+            errors.append(f"attempt {aid} references missing purpose {parts[0]}")
+        if attempt.get("status") not in ATTEMPT_STATUSES:
+            errors.append(f"invalid attempt status for {aid}: {attempt.get('status')!r}")
+    for rid, revision in data["revisions"].items():
+        parts = rid.split("/")
+        if len(parts) != 3 or revision.get("id") != rid:
+            errors.append(f"revision key/id mismatch: {rid}")
+            continue
+        if revision.get("attempt_id") not in data["attempts"]:
+            errors.append(f"revision {rid} references missing attempt {revision.get('attempt_id')}")
+        if revision.get("type") not in REVISION_TYPES:
+            errors.append(f"invalid revision type for {rid}: {revision.get('type')!r}")
+        if revision.get("status") not in REVISION_STATUSES:
+            errors.append(f"invalid revision status for {rid}: {revision.get('status')!r}")
+        for slot, rel in revision.get("slots", {}).items():
+            if slot not in SLOT_DIRS:
+                errors.append(f"revision {rid} has unknown slot {slot!r}")
+                continue
+            expected = slot_relpath(slot, parts[0], parts[1], parts[2])
+            if rel != expected:
+                errors.append(f"revision {rid} slot {slot} path {rel!r} != expected {expected!r}")
+            if not (root / rel).is_dir():
+                errors.append(f"revision {rid} slot {slot} path is missing: {rel}")
+        work = root / revision.get("work_path", "")
+        if not work.is_dir():
+            errors.append(f"revision {rid} work path is missing: {revision.get('work_path')}")
+            continue
+        manifest = work / "manifest.json"
+        if not manifest.is_file():
+            errors.append(f"revision {rid} manifest is missing: {manifest.relative_to(root)}")
+        else:
+            try:
+                manifest_data = read_raw_json(manifest)
+            except FileorgError as exc:
+                errors.append(str(exc))
+            else:
+                if manifest_data.get("generated_by") != "fileorg":
+                    errors.append(f"revision {rid} manifest is not marked generated_by=fileorg")
+                if manifest_data.get("entity_id") != rid:
+                    errors.append(f"revision {rid} manifest entity_id mismatch")
+        for slot, rel in revision.get("slots", {}).items():
+            link = work / slot
+            target = root / rel
+            if not symlink_points_to(link, target):
+                errors.append(f"revision {rid} work link {slot} is missing or incorrect")
+
+
+def strict_check_tree(root: Path, data: dict[str, Any], errors: list[str]) -> None:
+    legacy_roots = data.get("legacy_roots", {})
+    allowed_top = set(ALLOWED_UNMANAGED_ROOTS) | set(SLOT_DIRS.values()) | {WORK_ROOT}
+    for child in root.iterdir():
+        name = child.name
+        if name.startswith(".") and name not in allowed_top:
+            continue
+        if child.is_file() and name.endswith(".out"):
+            errors.append(f"root scheduler log is forbidden; move under logs/: {name}")
+        if name in FORBIDDEN_ROOTS and name not in legacy_roots:
+            errors.append(
+                f"forbidden top-level root {name}/ exists without legacy_roots entry"
+            )
+        if name not in allowed_top and name not in legacy_roots and name in FORBIDDEN_ROOTS:
+            continue
+    for slot, root_name in SLOT_DIRS.items():
+        slot_root = root / root_name
+        if not slot_root.exists():
+            continue
+        expected = expected_revision_slot_dirs(data, slot)
+        for path in slot_root.rglob("*"):
+            if not path.is_dir() or path.is_symlink():
+                continue
+            rel = str(path.relative_to(root))
+            depth = len(Path(rel).parts)
+            if depth == 4 and rel not in expected:
+                errors.append(f"unmanaged {slot} revision directory: {rel}")
+            elif depth < 4:
+                parts = Path(rel).parts
+                if depth == 2 and parts[1] not in data["purposes"]:
+                    errors.append(f"unmanaged {slot} purpose directory: {rel}")
+                if depth == 3 and f"{parts[1]}/{parts[2]}" not in data["attempts"]:
+                    errors.append(f"unmanaged {slot} attempt directory: {rel}")
+        for direct_file in slot_root.iterdir():
+            if direct_file.is_file() and direct_file.name != ".gitkeep":
+                errors.append(f"file directly under managed slot root is forbidden: {direct_file.relative_to(root)}")
+
+
+def cmd_check(args: argparse.Namespace) -> int:
+    root = resolve_root(args.root)
+    raw_data = read_raw_json(schema_path(root))
+    if raw_data.get("schema_version") == 1:
+        return cmd_legacy_v1_check(args)
+    data = read_schema(root)
+    errors: list[str] = []
+    if data.get("model") != ["purpose", "attempt", "revision", "slot"]:
+        errors.append("model must be ['purpose', 'attempt', 'revision', 'slot']")
+    if data.get("slots") != SLOT_DIRS:
+        errors.append("slots mismatch")
+    check_agents_notice(root, errors)
+    check_registered_records(root, data, errors)
+    if args.strict:
+        strict_check_tree(root, data, errors)
+    if errors:
+        for error in errors:
+            print(f"ERROR: {error}", file=sys.stderr)
+        return 1
+    print("OK")
+    return 0
+
+
+def cmd_deprecated_create(args: argparse.Namespace) -> int:
+    root = resolve_root(args.root)
+    raw_data = read_raw_json(schema_path(root))
+    if raw_data.get("schema_version") == 1:
+        return cmd_legacy_v1_create(args)
+    fail(
+        "The old `create <kind> <epic> <task> <revision>` command is retired. "
+        "Use `purpose create`, `attempt create`, then `revision create`; request "
+        "write locations with `path --slot <slot>`."
+    )
+
+
+def cmd_legacy_v1_create(args: argparse.Namespace) -> int:
+    root = resolve_root(args.root)
+    for label, value in (
+        ("kind", args.kind),
+        ("epic", args.epic),
+        ("task", args.task),
+        ("revision", args.revision),
+    ):
+        if value is None:
+            fail("legacy create usage: create <kind> <epic> <task> <revision> [--description TEXT]")
+        legacy_v1_validate_token(label, value)
+
+    data = read_legacy_v1_schema(root)
+    kind = args.kind
+    entity_id = legacy_v1_entity_id(kind, args.epic, args.task, args.revision)
+    rel_path = legacy_v1_path(kind, args.epic, args.task, args.revision)
+    entity_path = root / rel_path
+    if entity_id in data["entities"]:
+        existing = data["entities"][entity_id]
+        if existing.get("path") != rel_path:
+            fail(f"legacy entity {entity_id} already exists with different path {existing.get('path')!r}.")
+        entity_path.mkdir(parents=True, exist_ok=True)
+        print(str(entity_path))
+        return 0
+    if entity_path.exists():
+        fail(f"legacy path already exists but is unmanaged: {rel_path}")
+
+    entity_path.mkdir(parents=True, exist_ok=True)
+    op_id = legacy_v1_operation_id(data)
+    timestamp = now()
+    record = {
+        "id": entity_id,
+        "kind": kind,
+        "epic": args.epic,
+        "task": args.task,
+        "revision": args.revision,
+        "path": rel_path,
+        "description": args.description or "",
+        "status": "active",
+        "created_at": timestamp,
+        "updated_at": timestamp,
+        "operation_ids": [op_id],
+    }
+    data["entities"][entity_id] = record
+    data["operations"].append(
+        {
+            "id": op_id,
+            "timestamp": timestamp,
+            "operation": "create",
+            "entity_id": entity_id,
+            "path": rel_path,
+        }
+    )
+    atomic_write_json(schema_path(root), data)
+    print(str(entity_path))
+    return 0
+
+
+def cmd_legacy_v1_check(args: argparse.Namespace) -> int:
+    root = resolve_root(args.root)
+    data = read_legacy_v1_schema(root)
+    errors: list[str] = []
+    if data.get("project_root") != str(root):
+        errors.append(f"project_root mismatch: {data.get('project_root')!r} != {str(root)!r}")
+    for entity_id, entity in sorted(data["entities"].items()):
+        required = {"id", "kind", "epic", "task", "revision", "path", "status"}
+        missing = sorted(required - set(entity))
+        if missing:
+            errors.append(f"{entity_id} missing fields: {','.join(missing)}")
+            continue
+        expected_id = legacy_v1_entity_id(entity["kind"], entity["epic"], entity["task"], entity["revision"])
+        if entity_id != expected_id or entity["id"] != entity_id:
+            errors.append(f"entity id mismatch: {entity_id}")
+        expected_path = legacy_v1_path(entity["kind"], entity["epic"], entity["task"], entity["revision"])
+        if entity["path"] != expected_path:
+            errors.append(f"{entity_id} path {entity['path']!r} != expected {expected_path!r}")
+        if not (root / entity["path"]).is_dir():
+            archive_path = entity.get("archive_path")
+            if entity.get("status") == "archived" and archive_path and (root / archive_path).exists():
+                continue
+            errors.append(f"{entity_id} path is missing: {entity['path']}")
+    if errors:
+        for error in errors:
+            print(f"ERROR: {error}", file=sys.stderr)
+        return 1
+    print("OK")
+    return 0
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="fileorg",
+        description="Low-freedom file organization for purpose -> attempt -> revision -> slot.",
+    )
+    parser.add_argument("--root", default=".", help="Project root. Defaults to cwd.")
+    subparsers = parser.add_subparsers(dest="command", required=True)
+
+    init_parser = subparsers.add_parser("init", help="Initialize organize.schema and AGENTS.md notice.")
+    init_parser.add_argument(
+        "--replace-legacy-text-schema",
+        action="store_true",
+        help="Archive a non-JSON legacy organize.schema before creating v2 JSON schema.",
+    )
+    init_parser.set_defaults(func=cmd_init)
+
+    purpose_parser = subparsers.add_parser("purpose", help="Manage project purposes.")
+    purpose_sub = purpose_parser.add_subparsers(dest="purpose_command", required=True)
+    purpose_create = purpose_sub.add_parser("create", help="Create a numbered purpose.")
+    purpose_create.add_argument("slug")
+    purpose_create.add_argument("--title", required=True)
+    purpose_create.add_argument("--description")
+    purpose_create.set_defaults(func=cmd_purpose_create)
+    purpose_list = purpose_sub.add_parser("list", help="List purposes.")
+    purpose_list.set_defaults(func=cmd_purpose_list)
+
+    attempt_parser = subparsers.add_parser("attempt", help="Manage attempts under a purpose.")
+    attempt_sub = attempt_parser.add_subparsers(dest="attempt_command", required=True)
+    attempt_create = attempt_sub.add_parser("create", help="Create a numbered attempt.")
+    attempt_create.add_argument("purpose")
+    attempt_create.add_argument("slug")
+    attempt_create.add_argument("--hypothesis", required=True)
+    attempt_create.set_defaults(func=cmd_attempt_create)
+    attempt_list = attempt_sub.add_parser("list", help="List attempts under a purpose.")
+    attempt_list.add_argument("purpose")
+    attempt_list.set_defaults(func=cmd_attempt_list)
+
+    revision_parser = subparsers.add_parser("revision", help="Manage revisions under an attempt.")
+    revision_sub = revision_parser.add_subparsers(dest="revision_command", required=True)
+    revision_create = revision_sub.add_parser("create", help="Create a numbered revision and all slot paths.")
+    revision_create.add_argument("attempt_ref", help="<purpose>/<attempt>")
+    revision_create.add_argument("slug")
+    revision_create.add_argument("--type", required=True, choices=sorted(REVISION_TYPES))
+    revision_create.add_argument("--reason", required=True)
+    revision_create.add_argument("--parent", action="append", help="Parent revision ref; may repeat.")
+    revision_create.set_defaults(func=cmd_revision_create)
+    revision_list = revision_sub.add_parser("list", help="List revisions under an attempt.")
+    revision_list.add_argument("attempt_ref", help="<purpose>/<attempt>")
+    revision_list.set_defaults(func=cmd_revision_list)
+
+    path_parser = subparsers.add_parser("path", help="Print a managed slot path for a revision.")
+    path_parser.add_argument("revision_ref", help="<purpose>/<attempt>/<revision>")
+    path_parser.add_argument("--slot", required=True, choices=sorted(SLOT_DIRS))
+    path_parser.set_defaults(func=cmd_path)
+
+    materialize_parser = subparsers.add_parser("materialize", help="Regenerate work view links and CLI manifest.")
+    materialize_parser.add_argument("revision_ref", help="<purpose>/<attempt>/<revision>")
+    materialize_parser.set_defaults(func=cmd_materialize)
+
+    status_parser = subparsers.add_parser("status", help="Set purpose, attempt, or revision status.")
+    status_parser.add_argument("ref")
+    status_parser.add_argument("--status", required=True)
+    status_parser.add_argument("--reason", required=True)
+    status_parser.set_defaults(func=cmd_status)
+
+    taskmaster_parser = subparsers.add_parser("taskmaster", help="Attach taskmaster truth artifacts.")
+    taskmaster_sub = taskmaster_parser.add_subparsers(dest="taskmaster_command", required=True)
+    taskmaster_attach = taskmaster_sub.add_parser("attach", help="Attach a .codex-tasks directory to a revision.")
+    taskmaster_attach.add_argument("revision_ref", help="<purpose>/<attempt>/<revision>")
+    taskmaster_attach.add_argument("--task-dir", required=True)
+    taskmaster_attach.add_argument("--shape", required=True, choices=["single", "epic", "batch"])
+    taskmaster_attach.set_defaults(func=cmd_taskmaster_attach)
+
+    adopt_parser = subparsers.add_parser("adopt", help="Register a legacy path under a revision slot.")
+    adopt_parser.add_argument("existing_path")
+    adopt_parser.add_argument("--as", dest="revision_ref", required=True, help="<purpose>/<attempt>/<revision>")
+    adopt_parser.add_argument("--slot", required=True, choices=sorted(SLOT_DIRS))
+    adopt_parser.add_argument("--mode", default="link", choices=["link", "copy", "move"])
+    adopt_parser.add_argument("--name")
+    adopt_parser.add_argument("--reason", required=True)
+    adopt_parser.set_defaults(func=cmd_adopt)
+
+    check_parser = subparsers.add_parser("check", help="Validate schema, work views, manifests, and managed paths.")
+    check_parser.add_argument("--strict", action="store_true", help="Scan filesystem for unmanaged/forbidden paths.")
+    check_parser.set_defaults(func=cmd_check)
+
+    deprecated_create = subparsers.add_parser("create", help=argparse.SUPPRESS)
+    deprecated_create.add_argument("kind", nargs="?")
+    deprecated_create.add_argument("epic", nargs="?")
+    deprecated_create.add_argument("task", nargs="?")
+    deprecated_create.add_argument("revision", nargs="?")
+    deprecated_create.add_argument("--description")
+    deprecated_create.set_defaults(func=cmd_deprecated_create)
+
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    try:
+        return args.func(args)
+    except FileorgError as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 2
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
