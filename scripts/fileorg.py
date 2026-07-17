@@ -9,20 +9,25 @@ hand-writing managed directory names.
 from __future__ import annotations
 
 import argparse
+import fcntl
 import json
 import os
 import re
 import shutil
 import sys
 import tempfile
+from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
 
 SCHEMA_NAME = "organize.schema"
+OPERATIONS_SIDECAR_NAME = "organize.operations.jsonl"
 SCHEMA_VERSION = 2
 MANIFEST_VERSION = 1
+
+_PENDING_OPERATIONS_KEY = "_fileorg_pending_operations"
 
 SLOT_DIRS: dict[str, str] = {
     "inputs": "inputs",
@@ -48,6 +53,7 @@ LEGACY_V1_KIND_DIRS: dict[str, str] = {
 
 WORK_ROOT = "work"
 ARCHIVE_ROOT = "archive/fileorg"
+LOCK_NAME = ".fileorg.lock"
 
 BASE_SLUG_RE = re.compile(r"^[a-z][a-z0-9_-]*$")
 PURPOSE_ID_RE = re.compile(r"^\d{3}_[a-z][a-z0-9_-]*$")
@@ -182,6 +188,36 @@ def atomic_write_json(path: Path, data: dict[str, Any]) -> None:
     Path(temp_name).replace(path)
 
 
+def atomic_write_bytes(path: Path, data: bytes) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.NamedTemporaryFile("wb", dir=str(path.parent), delete=False) as handle:
+        handle.write(data)
+        handle.flush()
+        os.fsync(handle.fileno())
+        temp_name = handle.name
+    Path(temp_name).replace(path)
+
+
+@contextmanager
+def fileorg_lock(root: Path):
+    """Serialize mutating CLI commands for one project root."""
+    lock_path = root / ARCHIVE_ROOT / LOCK_NAME
+    try:
+        lock_path.parent.mkdir(parents=True, exist_ok=True)
+        handle = lock_path.open("a+", encoding="utf-8")
+        fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
+    except OSError as exc:
+        fail(f"Cannot acquire fileorg lock {lock_path}: {exc}")
+    try:
+        yield
+    finally:
+        try:
+            fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+            handle.close()
+        except OSError as exc:
+            fail(f"Cannot release fileorg lock {lock_path}: {exc}")
+
+
 def read_raw_json(path: Path) -> dict[str, Any]:
     try:
         with path.open("r", encoding="utf-8") as handle:
@@ -194,6 +230,62 @@ def read_raw_json(path: Path) -> dict[str, Any]:
     if not isinstance(data, dict):
         fail(f"{path} must contain a JSON object.")
     return data
+
+
+def operations_sidecar_path(root: Path) -> Path:
+    return root / OPERATIONS_SIDECAR_NAME
+
+
+def operation_storage(data: dict[str, Any]) -> str:
+    has_embedded = "operations" in data
+    has_compact = "operation_count" in data
+    if has_embedded == has_compact:
+        fail(
+            f"{SCHEMA_NAME} must use exactly one operation representation: "
+            "operations or operation_count."
+        )
+    if has_embedded:
+        if not isinstance(data["operations"], list):
+            fail(f"{SCHEMA_NAME} operations must be an array.")
+        return "embedded"
+    count = data["operation_count"]
+    if not isinstance(count, int) or isinstance(count, bool) or count < 0:
+        fail(f"{SCHEMA_NAME} operation_count must be a non-negative integer.")
+    return "compact"
+
+
+def validate_operation_records(records: list[Any], source: str) -> None:
+    for index, record in enumerate(records, start=1):
+        if not isinstance(record, dict):
+            fail(f"{source}:{index} must contain a JSON object.")
+        expected_id = f"op-{index:06d}"
+        if record.get("id") != expected_id:
+            fail(
+                f"{source}:{index} operation id {record.get('id')!r} "
+                f"!= expected {expected_id!r}."
+            )
+
+
+def validate_compact_operations(root: Path, count: int) -> None:
+    path = operations_sidecar_path(root)
+    if not path.is_file():
+        fail(f"compact {SCHEMA_NAME} is missing {OPERATIONS_SIDECAR_NAME}.")
+    records: list[Any] = []
+    try:
+        with path.open("r", encoding="utf-8") as handle:
+            for line_number, line in enumerate(handle, start=1):
+                try:
+                    records.append(json.loads(line))
+                except json.JSONDecodeError as exc:
+                    fail(f"{path}:{line_number} is not JSON ({exc}).")
+    except OSError as exc:
+        fail(f"Cannot read {path}: {exc}")
+    validate_operation_records(records, str(path))
+    if len(records) != count:
+        fail(
+            f"{SCHEMA_NAME} operation_count {count} does not match "
+            f"{OPERATIONS_SIDECAR_NAME} records {len(records)}."
+        )
 
 
 def read_schema(root: Path) -> dict[str, Any]:
@@ -209,6 +301,10 @@ def read_schema(root: Path) -> dict[str, Any]:
         )
     if data.get("slots") != SLOT_DIRS:
         fail("organize.schema slots do not match this fileorg version.")
+    if operation_storage(data) == "compact":
+        validate_compact_operations(root, data["operation_count"])
+    else:
+        validate_operation_records(data["operations"], f"{SCHEMA_NAME} operations")
     return data
 
 
@@ -255,26 +351,102 @@ def legacy_v1_validate_token(label: str, value: str) -> None:
         fail(f"{label} must be a single path token; got {value!r}.")
 
 
+def append_compact_operations(root: Path, start_count: int, records: list[dict[str, Any]]) -> None:
+    if not records:
+        return
+    path = operations_sidecar_path(root)
+    try:
+        with path.open("a", encoding="utf-8") as handle:
+            for offset, record in enumerate(records, start=1):
+                expected_id = f"op-{start_count + offset:06d}"
+                if record.get("id") != expected_id:
+                    fail(
+                        f"pending operation id {record.get('id')!r} != expected "
+                        f"{expected_id!r}."
+                    )
+                handle.write(json.dumps(record, sort_keys=True) + "\n")
+            handle.flush()
+            os.fsync(handle.fileno())
+    except OSError as exc:
+        fail(f"Cannot append {OPERATIONS_SIDECAR_NAME}: {exc}")
+
+
+def file_snapshot(path: Path) -> bytes | None:
+    try:
+        return path.read_bytes() if path.exists() else None
+    except OSError as exc:
+        fail(f"Cannot snapshot {path}: {exc}")
+
+
+def restore_file_snapshot(path: Path, snapshot: bytes | None) -> None:
+    if snapshot is None:
+        if path.exists():
+            path.unlink()
+    else:
+        atomic_write_bytes(path, snapshot)
+
+
 def write_schema(root: Path, data: dict[str, Any]) -> None:
     root.mkdir(parents=True, exist_ok=True)
-    data["project_root"] = str(root)
-    data["schema_version"] = SCHEMA_VERSION
-    data["slots"] = SLOT_DIRS
-    data["work_root"] = WORK_ROOT
-    data["archive_root"] = ARCHIVE_ROOT
-    data["agents_notice"] = AGENTS_NOTICE
-    atomic_write_json(schema_path(root), data)
+    storage = operation_storage(data)
+    pending = data.pop(_PENDING_OPERATIONS_KEY, [])
+    if not isinstance(pending, list) or not all(isinstance(record, dict) for record in pending):
+        fail("internal pending operation records are invalid.")
+    schema = schema_path(root)
+    sidecar = operations_sidecar_path(root)
+    schema_before = file_snapshot(schema)
+    sidecar_before = file_snapshot(sidecar) if storage == "compact" else None
+    try:
+        if storage == "compact":
+            count = data["operation_count"]
+            validate_compact_operations(root, count)
+            append_compact_operations(root, count, pending)
+            data["operation_count"] = count + len(pending)
+        elif pending:
+            fail("embedded operation schema cannot contain pending operation records.")
+        data["project_root"] = str(root)
+        data["schema_version"] = SCHEMA_VERSION
+        data["slots"] = SLOT_DIRS
+        data["work_root"] = WORK_ROOT
+        data["archive_root"] = ARCHIVE_ROOT
+        data["agents_notice"] = AGENTS_NOTICE
+        atomic_write_json(schema, data)
+    except Exception as exc:
+        rollback_errors: list[str] = []
+        for path, snapshot in ((schema, schema_before), (sidecar, sidecar_before)):
+            if path == sidecar and storage != "compact":
+                continue
+            try:
+                restore_file_snapshot(path, snapshot)
+            except OSError as rollback_exc:
+                rollback_errors.append(f"{path}: {rollback_exc}")
+        if rollback_errors:
+            fail(
+                f"schema commit failed ({exc}); rollback failed: "
+                + "; ".join(rollback_errors)
+            )
+        if isinstance(exc, FileorgError):
+            raise
+        fail(f"schema commit failed and prior files were restored: {exc}")
 
 
 def operation_id(data: dict[str, Any]) -> str:
-    return f"op-{len(data['operations']) + 1:06d}"
+    storage = operation_storage(data)
+    count = len(data["operations"]) if storage == "embedded" else data["operation_count"]
+    pending = data.get(_PENDING_OPERATIONS_KEY, [])
+    if not isinstance(pending, list):
+        fail("internal pending operation records are invalid.")
+    return f"op-{count + len(pending) + 1:06d}"
 
 
 def add_operation(data: dict[str, Any], op: str, **details: Any) -> str:
     op_id = operation_id(data)
     record = {"id": op_id, "timestamp": now(), "operation": op}
     record.update(details)
-    data["operations"].append(record)
+    if operation_storage(data) == "embedded":
+        data["operations"].append(record)
+    else:
+        data.setdefault(_PENDING_OPERATIONS_KEY, []).append(record)
     return op_id
 
 
@@ -598,6 +770,22 @@ def cmd_attempt_list(args: argparse.Namespace) -> int:
     return 0
 
 
+def remove_new_revision_paths(paths: list[tuple[Path, bool]]) -> None:
+    errors: list[str] = []
+    for path, existed_before in paths:
+        if existed_before or not (path.exists() or path.is_symlink()):
+            continue
+        try:
+            if path.is_symlink() or path.is_file():
+                path.unlink()
+            else:
+                shutil.rmtree(path)
+        except OSError as exc:
+            errors.append(f"{path}: {exc}")
+    if errors:
+        fail("revision rollback failed: " + "; ".join(errors))
+
+
 def cmd_revision_create(args: argparse.Namespace) -> int:
     root = resolve_root(args.root)
     validate_base_slug("revision slug", args.slug)
@@ -634,12 +822,20 @@ def cmd_revision_create(args: argparse.Namespace) -> int:
         "adopted": [],
         "taskmaster": None,
     }
+    new_paths = [
+        (root / rel, (root / rel).exists() or (root / rel).is_symlink())
+        for rel in [*slots.values(), record["work_path"]]
+    ]
     data["revisions"][rid] = record
     attempt_record["revision_ids"].append(rid)
     attempt_record["updated_at"] = now()
     add_operation(data, "revision_create", revision=rid, type=args.type)
-    materialize_revision(root, data, record)
-    write_schema(root, data)
+    try:
+        materialize_revision(root, data, record)
+        write_schema(root, data)
+    except Exception:
+        remove_new_revision_paths(new_paths)
+        raise
     print(rid)
     return 0
 
@@ -1145,7 +1341,21 @@ def build_parser() -> argparse.ArgumentParser:
 def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
+    mutating_commands = {
+        cmd_init,
+        cmd_purpose_create,
+        cmd_attempt_create,
+        cmd_revision_create,
+        cmd_materialize,
+        cmd_status,
+        cmd_taskmaster_attach,
+        cmd_adopt,
+        cmd_deprecated_create,
+    }
     try:
+        if args.func in mutating_commands:
+            with fileorg_lock(resolve_root(args.root)):
+                return args.func(args)
         return args.func(args)
     except FileorgError as exc:
         print(f"ERROR: {exc}", file=sys.stderr)

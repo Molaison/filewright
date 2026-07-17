@@ -70,6 +70,17 @@ hand.
 }
 ```
 
+## Operation history storage
+
+Use exactly one operation-history representation per schema:
+
+- **Embedded:** `operations` is an array in `organize.schema` (the default).
+- **Compact:** replace `operations` with a non-negative integer `operation_count`, and store exactly that many JSON-object records in root-level `organize.operations.jsonl`.
+
+The representations are mutually exclusive. Every record, in either representation, must have contiguous IDs `op-000001`, `op-000002`, and so on; malformed JSONL, non-object records, ID gaps, and count mismatches make the schema invalid. The JSONL sidecar is required only for compact schemas.
+
+Mutating commands hold an exclusive cross-process lock at `archive/fileorg/.fileorg.lock` from schema read through filesystem materialization and schema commit. Compact commits append and fsync the sidecar before atomically replacing the schema. If schema commit fails, fileorg restores the exact prior schema and sidecar bytes; a rollback failure is reported as an error and requires manual recovery from those files. A failed new revision creation also removes only paths it created, so it does not leave unregistered slot directories or manifests.
+
 ## Purpose record
 
 ```json
