@@ -11,7 +11,7 @@ purpose -> attempt -> revision -> slot
 - `purpose`: stable goal.
 - `attempt`: one strategy for the goal.
 - `revision`: one trial/debug/fix/aggregate/publish/adopt step inside an attempt.
-- `slot`: fixed file class.
+- `slot`: fixed file class selected only when one revision needs it.
 
 Slot roots are fixed:
 
@@ -129,7 +129,9 @@ Allowed statuses: `active`, `accepted`, `abandoned`, `superseded`, `archived`.
   "slug": "initial_trial",
   "type": "trial",
   "status": "planned",
-  "reason": "First implementation of this strategy",
+  "reason": "Test whether linkage constraints preserve geometry",
+  "action": "Run constrained relaxation",
+  "result": null,
   "slots": {
     "config": "config/001_final_evidence/01_linkage_cst_relax/01_initial_trial",
     "runs": "runs/001_final_evidence/01_linkage_cst_relax/01_initial_trial",
@@ -142,7 +144,13 @@ Allowed statuses: `active`, `accepted`, `abandoned`, `superseded`, `archived`.
 }
 ```
 
-All seven slots are present in real records. Allowed revision types:
+With explicit `--slot` values, only those slots are present in `slots`;
+unselected slot directories and work links do not exist. The compatibility
+form with no `--slot` retains all seven slots. `reason` records Why, `action`
+records the short human-facing How, and `result` remains `null` until an
+observed outcome is explicitly submitted. Compatibility and older schema-v2
+records may omit `action` and `result`; readers and exports preserve that
+absence rather than inventing values. Allowed revision types:
 `trial`, `debug`, `fix`, `aggregate`, `publish`, `adopt`. Allowed statuses:
 `planned`, `running`, `failed`, `debug`, `accepted`, `superseded`, `abandoned`,
 `archived`.
@@ -166,7 +174,14 @@ The manifest duplicates selected schema fields for easy review and recovery:
   "project_root": "/abs/project",
   "purpose": {"id": "001_final_evidence", "title": "Final manuscript evidence", "status": "active"},
   "attempt": {"id": "001_final_evidence/01_linkage_cst_relax", "hypothesis": "...", "status": "active"},
-  "revision": {"id": "...", "type": "trial", "status": "planned", "reason": "..."},
+  "revision": {
+    "id": "...",
+    "type": "trial",
+    "status": "planned",
+    "reason": "...",
+    "action": "Run constrained relaxation",
+    "result": null
+  },
   "slots": {
     "runs": {"path": "runs/...", "absolute_path": "/abs/project/runs/..."}
   },
@@ -177,7 +192,8 @@ The manifest duplicates selected schema fields for easy review and recovery:
 }
 ```
 
-Only the CLI writes this file. Regenerate it with:
+Only the CLI writes this file. Its `slots` object contains only allocated slots.
+Regenerate it with:
 
 ```bash
 python /path/to/fileorg.py --root /project materialize \
@@ -186,7 +202,24 @@ python /path/to/fileorg.py --root /project materialize \
 
 ## Taskmaster coupling
 
-Attach a taskmaster task directory to a revision:
+Preferred: attach a taskmaster task directory atomically while creating the
+revision. The task directory must already exist and contain at least one
+recognized truth file:
+
+```bash
+python /path/to/fileorg.py --root /project revision create \
+  001_final_evidence/01_linkage_cst_relax initial_trial \
+  --type trial \
+  --reason "Produce evidence tracked by taskmaster" \
+  --action "Run and analyze the benchmark" \
+  --slot runs --slot analysis --slot logs \
+  --task-dir .codex-tasks/20260630-final-evidence --shape single \
+  --format json
+```
+
+Invalid taskmaster input aborts before any revision schema, slot directory, or
+work view is created. Standalone attach remains available for an existing
+revision:
 
 ```bash
 python /path/to/fileorg.py --root /project taskmaster attach \
@@ -215,34 +248,86 @@ Initialize:
 python /path/to/fileorg.py --root /project init
 ```
 
-Create entities:
+Create purpose and attempt entities, then allocate a complete work revision in
+one call:
 
 ```bash
 purpose=$(python /path/to/fileorg.py --root /project purpose create final_evidence --title "Final evidence")
 attempt=$(python /path/to/fileorg.py --root /project attempt create "$purpose" linkage_cst --hypothesis "try constraints")
-revision=$(python /path/to/fileorg.py --root /project revision create "$attempt" initial_trial --type trial --reason "first run")
+work_json=$(python /path/to/fileorg.py --root /project revision create \
+  "$attempt" initial_trial --type trial \
+  --reason "Test the first constrained run" \
+  --action "Run constrained relaxation" \
+  --slot config --slot runs --slot logs \
+  --format json)
 ```
 
-Request a slot path:
+`--format json` requires an explicit `--action` and at least one `--slot`. It
+prints one object containing `revision`, `work_path`, `manifest_path`, and every
+selected slot. Work, manifest, and slot entries all use the same shape:
+
+```json
+{"relative_path": "runs/...", "absolute_path": "/project/runs/..."}
+```
+
+It creates and links only the explicitly selected slots.
+
+For compatibility, the original invocation remains valid. With no `--action`,
+`--slot`, or `--format json`, it creates all seven slots, omits unknown
+Action/Result fields, and prints only the revision ID:
 
 ```bash
-python /path/to/fileorg.py --root /project path "$revision" --slot runs
+revision=$(python /path/to/fileorg.py --root /project revision create \
+  "$attempt" initial_trial --type trial --reason "first run")
 ```
+
+For an existing revision, one `path` call with no `--slot` returns a JSON object
+for every registered slot. The work view and each slot include relative and
+absolute paths:
+
+```bash
+python /path/to/fileorg.py --root /project path REVISION_ID
+```
+
+Repeat `--slot` within the same call to return a selected subset:
+
+```bash
+python /path/to/fileorg.py --root /project path REVISION_ID \
+  --slot runs --slot analysis --slot logs
+```
+
+Never loop over slots with separate `path` commands. If any requested slot is
+unregistered or its directory is missing, the whole query fails without partial
+JSON. An explicit single `path --slot runs` still prints the absolute path for
+compatibility only. Path queries do not change taskmaster state.
 
 Adopt a legacy path:
 
 ```bash
 python /path/to/fileorg.py --root /project adopt data/legacy_result \
-  --as "$revision" --slot analysis --mode link --name legacy_result \
+  --as REVISION_ID --slot analysis --mode link --name legacy_result \
   --reason "legacy import"
 ```
 
 Set status:
 
 ```bash
-python /path/to/fileorg.py --root /project status "$revision" \
-  --status failed --reason "atom names mismatched"
+python /path/to/fileorg.py --root /project status REVISION_ID \
+  --status accepted --reason "validation passed" \
+  --result "All linkage geometry checks passed"
 ```
+
+Export the current schema truth as a stable Markdown story on stdout:
+
+```bash
+python /path/to/fileorg.py --root /project export markdown
+```
+
+The story is grouped by purpose, attempt, and revision creation time and shows
+Goal, Hypothesis, Why, Action, explicit Result/status, selected slots, and any
+taskmaster attachment. A missing result is shown as not recorded; it is never
+inferred from status or prose. Compact schemas validate the JSONL operations
+sidecar while keeping `organize.schema` revision records as narrative truth.
 
 Validate:
 

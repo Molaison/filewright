@@ -78,6 +78,17 @@ AGENTS_END = "<!-- file-organize:end -->"
 AGENTS_NOTICE = (
     "This project uses the file-organize skill. Do not hand-create managed "
     "paths under inputs/, config/, runs/, analysis/, logs/, scratch/, "
+    "publish/, or work/. Use one fileorg `revision create --format json` call "
+    "with explicit `--action` and `--slot` values to allocate a work revision "
+    "with only its required slots. Its JSON output contains the "
+    "work and slot paths. For existing work, one `path` call returns all "
+    "allocated slots or all requested `--slot` values; do not query in a loop. "
+    "manifest.json files are CLI-generated only. Couple multi-step work to "
+    "taskmaster in the same creation call when possible."
+)
+LEGACY_AGENTS_NOTICE = (
+    "This project uses the file-organize skill. Do not hand-create managed "
+    "paths under inputs/, config/, runs/, analysis/, logs/, scratch/, "
     "publish/, or work/. Use the bundled fileorg CLI to create purpose -> "
     "attempt -> revision entities and to request slot paths. manifest.json "
     "files are CLI-generated only. Couple multi-step work to taskmaster by "
@@ -582,7 +593,26 @@ def taskmaster_truth_files(root: Path, task_dir_rel: str) -> list[str]:
         "batch/workers-input.csv",
         "batch/workers-output.csv",
     ]
-    return [name for name in names if (task_dir / name).exists()]
+    return [name for name in names if (task_dir / name).is_file()]
+
+
+def taskmaster_attachment(root: Path, task_dir: str, shape: str) -> dict[str, Any]:
+    task_dir_path = root / task_dir if not Path(task_dir).is_absolute() else Path(task_dir)
+    task_dir_rel = str(ensure_relative_to_root(root, task_dir_path))
+    if not (root / task_dir_rel).is_dir():
+        fail(f"taskmaster task directory does not exist: {root / task_dir_rel}")
+    truth_files = taskmaster_truth_files(root, task_dir_rel)
+    if not truth_files:
+        fail(
+            f"No taskmaster truth files found under {task_dir_rel}; expected "
+            "TODO.csv, SPEC.md, EPIC.md, or SUBTASKS.csv."
+        )
+    return {
+        "task_dir": task_dir_rel,
+        "shape": shape,
+        "truth_files": truth_files,
+        "attached_at": now(),
+    }
 
 
 def build_manifest(root: Path, data: dict[str, Any], revision: dict[str, Any]) -> dict[str, Any]:
@@ -595,6 +625,15 @@ def build_manifest(root: Path, data: dict[str, Any], revision: dict[str, Any]) -
         }
         for slot, rel in revision["slots"].items()
     }
+    revision_manifest = {
+        "id": revision["id"],
+        "type": revision["type"],
+        "status": revision["status"],
+        "reason": revision["reason"],
+    }
+    for field in ("action", "result"):
+        if field in revision:
+            revision_manifest[field] = revision[field]
     return {
         "manifest_schema_version": MANIFEST_VERSION,
         "generated_by": "fileorg",
@@ -611,12 +650,7 @@ def build_manifest(root: Path, data: dict[str, Any], revision: dict[str, Any]) -
             "hypothesis": attempt["hypothesis"],
             "status": attempt["status"],
         },
-        "revision": {
-            "id": revision["id"],
-            "type": revision["type"],
-            "status": revision["status"],
-            "reason": revision["reason"],
-        },
+        "revision": revision_manifest,
         "slots": slots,
         "work_path": revision["work_path"],
         "parents": revision.get("parents", []),
@@ -786,14 +820,56 @@ def remove_new_revision_paths(paths: list[tuple[Path, bool]]) -> None:
         fail("revision rollback failed: " + "; ".join(errors))
 
 
+def path_output(root: Path, relative_path: str) -> dict[str, str]:
+    return {
+        "relative_path": relative_path,
+        "absolute_path": str(root / relative_path),
+    }
+
+
+def revision_paths_output(
+    root: Path,
+    record: dict[str, Any],
+    slots: list[str],
+) -> dict[str, Any]:
+    return {
+        "revision": record["id"],
+        "slots": {
+            slot: path_output(root, record["slots"][slot])
+            for slot in slots
+        },
+        "work_path": path_output(root, record["work_path"]),
+    }
+
+
+def revision_creation_output(root: Path, record: dict[str, Any]) -> dict[str, Any]:
+    output = revision_paths_output(root, record, list(record["slots"]))
+    manifest_relpath = str(Path(record["work_path"]) / "manifest.json")
+    output["manifest_path"] = path_output(root, manifest_relpath)
+    return output
+
+
 def cmd_revision_create(args: argparse.Namespace) -> int:
     root = resolve_root(args.root)
     validate_base_slug("revision slug", args.slug)
+    if args.format == "json" and (args.action is None or args.slot is None):
+        fail("--format json requires --action and at least one --slot.")
+    if args.action is not None and not args.action.strip():
+        fail("revision action must not be empty.")
     if args.type not in REVISION_TYPES:
         fail(f"revision type must be one of {', '.join(sorted(REVISION_TYPES))}.")
+    if args.slot is not None and len(set(args.slot)) != len(args.slot):
+        fail("each revision slot may be declared only once.")
+    if (args.task_dir is None) != (args.shape is None):
+        fail("--task-dir and --shape must be provided together.")
     purpose, attempt = split_attempt_ref(args.attempt_ref)
     data = read_schema(root)
     attempt_record = get_attempt(data, purpose, attempt)
+    taskmaster = (
+        taskmaster_attachment(root, args.task_dir, args.shape)
+        if args.task_dir is not None
+        else None
+    )
     existing = [data["revisions"][rid] for rid in attempt_record.get("revision_ids", [])]
     number = next_number(existing, 2)
     revision = attempt_or_revision_id(number, args.slug)
@@ -803,7 +879,12 @@ def cmd_revision_create(args: argparse.Namespace) -> int:
         split_revision_ref(parent)
         if parent not in data["revisions"]:
             fail(f"Unknown parent revision: {parent}")
-    slots = {slot: slot_relpath(slot, purpose, attempt, revision) for slot in SLOT_DIRS}
+    selected_slots = set(args.slot or SLOT_DIRS)
+    slots = {
+        slot: slot_relpath(slot, purpose, attempt, revision)
+        for slot in SLOT_DIRS
+        if slot in selected_slots
+    }
     record = {
         "id": rid,
         "purpose": purpose,
@@ -820,8 +901,11 @@ def cmd_revision_create(args: argparse.Namespace) -> int:
         "work_path": work_relpath(purpose, attempt, revision),
         "parents": parents,
         "adopted": [],
-        "taskmaster": None,
+        "taskmaster": taskmaster,
     }
+    if args.action is not None:
+        record["action"] = args.action
+        record["result"] = None
     new_paths = [
         (root / rel, (root / rel).exists() or (root / rel).is_symlink())
         for rel in [*slots.values(), record["work_path"]]
@@ -829,14 +913,32 @@ def cmd_revision_create(args: argparse.Namespace) -> int:
     data["revisions"][rid] = record
     attempt_record["revision_ids"].append(rid)
     attempt_record["updated_at"] = now()
-    add_operation(data, "revision_create", revision=rid, type=args.type)
+    operation_details = {
+        "revision": rid,
+        "type": args.type,
+        "slots": list(slots),
+    }
+    if args.action is not None:
+        operation_details["action"] = args.action
+    add_operation(data, "revision_create", **operation_details)
+    if taskmaster is not None:
+        add_operation(
+            data,
+            "taskmaster_attach",
+            revision=rid,
+            task_dir=taskmaster["task_dir"],
+            shape=taskmaster["shape"],
+        )
     try:
         materialize_revision(root, data, record)
         write_schema(root, data)
     except Exception:
         remove_new_revision_paths(new_paths)
         raise
-    print(rid)
+    if args.format == "json":
+        print(json.dumps(revision_creation_output(root, record), sort_keys=True))
+    else:
+        print(rid)
     return 0
 
 
@@ -855,16 +957,45 @@ def cmd_revision_list(args: argparse.Namespace) -> int:
 
 def cmd_path(args: argparse.Namespace) -> int:
     root = resolve_root(args.root)
-    if args.slot not in SLOT_DIRS:
-        fail(f"slot must be one of {', '.join(SLOT_DIRS)}; got {args.slot!r}.")
     purpose, attempt, revision = split_revision_ref(args.revision_ref)
     data = read_schema(root)
     record = get_revision(data, purpose, attempt, revision)
-    rel = record["slots"][args.slot]
-    path = root / rel
-    if not path.exists():
-        fail(f"Slot path is missing: {path}. Run `fileorg materialize {record['id']}`.")
-    print(str(path))
+    registered = record.get("slots", {})
+    requested = args.slot or [slot for slot in SLOT_DIRS if slot in registered]
+    if not requested:
+        fail(f"Revision {record['id']} has no allocated slots.")
+    if len(set(requested)) != len(requested):
+        fail("each queried slot may be declared only once.")
+    unregistered = [slot for slot in requested if slot not in registered]
+    if unregistered:
+        if len(unregistered) == 1:
+            fail(
+                f"Slot {unregistered[0]!r} was not allocated for revision "
+                f"{record['id']}."
+            )
+        fail(
+            f"Slots {', '.join(repr(slot) for slot in unregistered)} were not "
+            f"allocated for revision {record['id']}."
+        )
+    missing = [
+        str(root / registered[slot])
+        for slot in requested
+        if not (root / registered[slot]).is_dir()
+    ]
+    if missing:
+        fail(
+            "Slot paths are missing: "
+            + ", ".join(missing)
+            + f". Run `fileorg materialize {record['id']}`."
+        )
+    if args.slot is not None and len(requested) == 1:
+        print(str(root / registered[requested[0]]))
+        return 0
+    work_path = root / record["work_path"]
+    if not work_path.is_dir():
+        fail(f"Work path is missing: {work_path}. Run `fileorg materialize {record['id']}`.")
+    output = revision_paths_output(root, record, requested)
+    print(json.dumps(output, sort_keys=True))
     return 0
 
 
@@ -901,14 +1032,22 @@ def cmd_status(args: argparse.Namespace) -> int:
         entity_type = "revision"
     else:
         fail(f"status ref must be purpose, attempt, or revision id; got {args.ref!r}.")
+    if args.result is not None and entity_type != "revision":
+        fail("--result can only be recorded for a revision.")
     if args.status not in allowed:
         fail(f"Invalid {entity_type} status {args.status!r}; choose from {sorted(allowed)}.")
     record["status"] = args.status
     record["updated_at"] = now()
-    record.setdefault("status_history", []).append(
-        {"timestamp": now(), "status": args.status, "reason": args.reason}
-    )
-    add_operation(data, "status", entity=args.ref, status=args.status, reason=args.reason)
+    status_event = {"timestamp": now(), "status": args.status, "reason": args.reason}
+    operation_details = {"entity": args.ref, "status": args.status, "reason": args.reason}
+    if args.result is not None:
+        if not args.result.strip():
+            fail("revision result must not be empty.")
+        record["result"] = args.result
+        status_event["result"] = args.result
+        operation_details["result"] = args.result
+    record.setdefault("status_history", []).append(status_event)
+    add_operation(data, "status", **operation_details)
     if entity_type == "revision":
         materialize_revision(root, data, record)
     write_schema(root, data)
@@ -921,27 +1060,14 @@ def cmd_taskmaster_attach(args: argparse.Namespace) -> int:
     purpose, attempt, revision = split_revision_ref(args.revision_ref)
     data = read_schema(root)
     record = get_revision(data, purpose, attempt, revision)
-    task_dir_path = root / args.task_dir if not Path(args.task_dir).is_absolute() else Path(args.task_dir)
-    task_dir_rel = str(ensure_relative_to_root(root, task_dir_path))
-    if not (root / task_dir_rel).is_dir():
-        fail(f"taskmaster task directory does not exist: {root / task_dir_rel}")
-    truth_files = taskmaster_truth_files(root, task_dir_rel)
-    if not truth_files:
-        fail(
-            f"No taskmaster truth files found under {task_dir_rel}; expected TODO.csv, SPEC.md, EPIC.md, or SUBTASKS.csv."
-        )
-    record["taskmaster"] = {
-        "task_dir": task_dir_rel,
-        "shape": args.shape,
-        "truth_files": truth_files,
-        "attached_at": now(),
-    }
+    attachment = taskmaster_attachment(root, args.task_dir, args.shape)
+    record["taskmaster"] = attachment
     record["updated_at"] = now()
     add_operation(
         data,
         "taskmaster_attach",
         revision=record["id"],
-        task_dir=task_dir_rel,
+        task_dir=attachment["task_dir"],
         shape=args.shape,
     )
     materialize_revision(root, data, record)
@@ -965,6 +1091,8 @@ def cmd_adopt(args: argparse.Namespace) -> int:
     purpose, attempt, revision = split_revision_ref(args.revision_ref)
     data = read_schema(root)
     record = get_revision(data, purpose, attempt, revision)
+    if args.slot not in record.get("slots", {}):
+        fail(f"Slot {args.slot!r} was not allocated for revision {record['id']}.")
     source = Path(args.existing_path)
     if not source.is_absolute():
         source = root / source
@@ -1004,18 +1132,129 @@ def cmd_adopt(args: argparse.Namespace) -> int:
     return 0
 
 
+def story_field(record: dict[str, Any], field: str) -> str:
+    if field not in record:
+        return "_Not recorded (legacy schema v2 record)._"
+    value = record[field]
+    if value is None or (isinstance(value, str) and not value.strip()):
+        return "_Not recorded yet._"
+    return str(value)
+
+
+def record_sort_key(record: dict[str, Any]) -> tuple[str, int, str]:
+    number = record.get("number")
+    return (
+        str(record.get("created_at", "")),
+        number if isinstance(number, int) else 0,
+        str(record.get("id", "")),
+    )
+
+
+def render_markdown_story(data: dict[str, Any]) -> str:
+    lines = ["# File-organize Work Story", ""]
+    purposes = sorted(data["purposes"].values(), key=record_sort_key)
+    if not purposes:
+        return "# File-organize Work Story\n\n_No purposes recorded._\n"
+    for purpose in purposes:
+        lines.extend(
+            [
+                f"## Goal: {purpose['title']} (`{purpose['id']}`)",
+                "",
+                f"- Status: `{purpose['status']}`",
+            ]
+        )
+        if purpose.get("description"):
+            lines.append(f"- Description: {purpose['description']}")
+        lines.append("")
+        attempts = sorted(
+            (
+                attempt
+                for attempt in data["attempts"].values()
+                if attempt.get("purpose") == purpose["id"]
+            ),
+            key=record_sort_key,
+        )
+        if not attempts:
+            lines.extend(["_No attempts recorded._", ""])
+            continue
+        for attempt in attempts:
+            lines.extend(
+                [
+                    f"### Attempt: `{attempt['id']}`",
+                    "",
+                    f"- Hypothesis: {story_field(attempt, 'hypothesis')}",
+                    f"- Status: `{attempt['status']}`",
+                    "",
+                ]
+            )
+            revisions = sorted(
+                (
+                    revision
+                    for revision in data["revisions"].values()
+                    if revision.get("attempt_id") == attempt["id"]
+                ),
+                key=record_sort_key,
+            )
+            if not revisions:
+                lines.extend(["_No work revisions recorded._", ""])
+                continue
+            for revision in revisions:
+                lines.extend(
+                    [
+                        f"#### Work: `{revision['id']}`",
+                        "",
+                        f"- Created: `{revision.get('created_at', 'not recorded')}`",
+                        f"- Type: `{revision['type']}`",
+                        f"- Status: `{revision['status']}`",
+                        f"- Why: {story_field(revision, 'reason')}",
+                        f"- Action: {story_field(revision, 'action')}",
+                        f"- Result: {story_field(revision, 'result')}",
+                    ]
+                )
+                slots = revision.get("slots", {})
+                if slots:
+                    lines.append("- Slots:")
+                    for slot in SLOT_DIRS:
+                        if slot in slots:
+                            lines.append(f"  - `{slot}`: `{slots[slot]}`")
+                else:
+                    lines.append("- Slots: _None registered._")
+                taskmaster = revision.get("taskmaster")
+                if taskmaster:
+                    truth = ", ".join(f"`{name}`" for name in taskmaster["truth_files"])
+                    lines.append(
+                        f"- Taskmaster: `{taskmaster['task_dir']}` "
+                        f"(shape: `{taskmaster['shape']}`; truth: {truth})"
+                    )
+                else:
+                    lines.append("- Taskmaster: _Not attached._")
+                lines.append("")
+    return "\n".join(lines).rstrip() + "\n"
+
+
+def cmd_export_markdown(args: argparse.Namespace) -> int:
+    root = resolve_root(args.root)
+    data = read_schema(root)
+    sys.stdout.write(render_markdown_story(data))
+    return 0
+
+
 def check_agents_notice(root: Path, errors: list[str]) -> None:
     agents = root / "AGENTS.md"
     if not agents.exists():
         errors.append("AGENTS.md is missing")
         return
     text = agents.read_text(encoding="utf-8")
-    if AGENTS_NOTICE not in text:
+    if AGENTS_NOTICE not in text and LEGACY_AGENTS_NOTICE not in text:
         errors.append("AGENTS.md is missing the current file-organize notice")
 
 
 def expected_revision_slot_dirs(data: dict[str, Any], slot: str) -> set[str]:
-    return {record["slots"][slot] for record in data["revisions"].values()}
+    return {
+        record["slots"][slot]
+        for record in data["revisions"].values()
+        if slot in record.get("slots", {})
+    }
 
 
 def check_registered_records(root: Path, data: dict[str, Any], errors: list[str]) -> None:
@@ -1147,8 +1386,8 @@ def cmd_deprecated_create(args: argparse.Namespace) -> int:
         return cmd_legacy_v1_create(args)
     fail(
         "The old `create <kind> <epic> <task> <revision>` command is retired. "
-        "Use `purpose create`, `attempt create`, then `revision create`; request "
-        "write locations with `path --slot <slot>`."
+        "Use `purpose create`, `attempt create`, then one `revision create` "
+        "call with `--action`, every required `--slot`, and `--format json`."
     )
 
 
@@ -1280,20 +1519,46 @@ def build_parser() -> argparse.ArgumentParser:
 
     revision_parser = subparsers.add_parser("revision", help="Manage revisions under an attempt.")
     revision_sub = revision_parser.add_subparsers(dest="revision_command", required=True)
-    revision_create = revision_sub.add_parser("create", help="Create a numbered revision and all slot paths.")
+    revision_create = revision_sub.add_parser(
+        "create",
+        help="Create a revision; optionally select work slots and JSON output.",
+    )
     revision_create.add_argument("attempt_ref", help="<purpose>/<attempt>")
     revision_create.add_argument("slug")
     revision_create.add_argument("--type", required=True, choices=sorted(REVISION_TYPES))
     revision_create.add_argument("--reason", required=True)
+    revision_create.add_argument("--action")
+    revision_create.add_argument(
+        "--slot",
+        action="append",
+        choices=sorted(SLOT_DIRS),
+        help="Required slot; repeat for each slot needed. Omit for legacy all-slot creation.",
+    )
+    revision_create.add_argument(
+        "--format",
+        choices=["id", "json"],
+        default="id",
+        help="Output revision ID (default) or reusable work/slot JSON.",
+    )
     revision_create.add_argument("--parent", action="append", help="Parent revision ref; may repeat.")
+    revision_create.add_argument("--task-dir")
+    revision_create.add_argument("--shape", choices=["single", "epic", "batch"])
     revision_create.set_defaults(func=cmd_revision_create)
     revision_list = revision_sub.add_parser("list", help="List revisions under an attempt.")
     revision_list.add_argument("attempt_ref", help="<purpose>/<attempt>")
     revision_list.set_defaults(func=cmd_revision_list)
 
-    path_parser = subparsers.add_parser("path", help="Print a managed slot path for a revision.")
+    path_parser = subparsers.add_parser(
+        "path",
+        help="Query all registered slot paths, or selected slots in one call.",
+    )
     path_parser.add_argument("revision_ref", help="<purpose>/<attempt>/<revision>")
-    path_parser.add_argument("--slot", required=True, choices=sorted(SLOT_DIRS))
+    path_parser.add_argument(
+        "--slot",
+        action="append",
+        choices=sorted(SLOT_DIRS),
+        help="Select a slot; repeat for multiple slots. Omit to return all registered slots.",
+    )
     path_parser.set_defaults(func=cmd_path)
 
     materialize_parser = subparsers.add_parser("materialize", help="Regenerate work view links and CLI manifest.")
@@ -1304,6 +1569,7 @@ def build_parser() -> argparse.ArgumentParser:
     status_parser.add_argument("ref")
     status_parser.add_argument("--status", required=True)
     status_parser.add_argument("--reason", required=True)
+    status_parser.add_argument("--result", help="Explicit observed result for a revision.")
     status_parser.set_defaults(func=cmd_status)
 
     taskmaster_parser = subparsers.add_parser("taskmaster", help="Attach taskmaster truth artifacts.")
@@ -1326,6 +1592,11 @@ def build_parser() -> argparse.ArgumentParser:
     check_parser = subparsers.add_parser("check", help="Validate schema, work views, manifests, and managed paths.")
     check_parser.add_argument("--strict", action="store_true", help="Scan filesystem for unmanaged/forbidden paths.")
     check_parser.set_defaults(func=cmd_check)
+
+    export_parser = subparsers.add_parser("export", help="Export schema truth without creating another truth source.")
+    export_sub = export_parser.add_subparsers(dest="export_command", required=True)
+    export_markdown = export_sub.add_parser("markdown", help="Print a Why/Action/Result work story.")
+    export_markdown.set_defaults(func=cmd_export_markdown)
 
     deprecated_create = subparsers.add_parser("create", help=argparse.SUPPRESS)
     deprecated_create.add_argument("kind", nargs="?")
