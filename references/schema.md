@@ -1,5 +1,15 @@
 # fileorg schema reference
 
+## Contents
+
+- Model and project files
+- Schema and operation-history storage
+- Purpose, attempt, and revision records
+- CLI-generated manifests
+- Taskmaster coupling
+- Commands and Markdown story export
+- Strict validation
+
 ## Model
 
 `fileorg` manages paths through this hierarchy:
@@ -79,7 +89,55 @@ Use exactly one operation-history representation per schema:
 
 The representations are mutually exclusive. Every record, in either representation, must have contiguous IDs `op-000001`, `op-000002`, and so on; malformed JSONL, non-object records, ID gaps, and count mismatches make the schema invalid. The JSONL sidecar is required only for compact schemas.
 
-Mutating commands hold an exclusive cross-process lock at `archive/fileorg/.fileorg.lock` from schema read through filesystem materialization and schema commit. Compact commits append and fsync the sidecar before atomically replacing the schema. If schema commit fails, fileorg restores the exact prior schema and sidecar bytes; a rollback failure is reported as an error and requires manual recovery from those files. A failed new revision creation also removes only paths it created, so it does not leave unregistered slot directories or manifests.
+Every operation also requires string `timestamp` and `operation` fields. For a
+recognized semantic operation, each field is type-checked when present:
+
+| Operation | String fields | String-array fields |
+|---|---|---|
+| `purpose_create` | `purpose`, `title`, `description` | — |
+| `attempt_create` | `purpose`, `attempt`, `hypothesis` | — |
+| `revision_create` | `revision`, `type`, `reason`, `action` | `slots`, `parents` |
+| `status` | `entity`, `status`, `reason`, `result` | — |
+| `taskmaster_attach` | `revision`, `task_dir`, `shape` | — |
+| `adopt` | `revision`, `slot`, `source`, `path`, `mode`, `reason`, `adopted_at` | — |
+
+Fields are optional only for compatibility with older schema-v2 records.
+Unknown operation names remain valid and preserved for forward compatibility,
+but Markdown export ignores them. A recognized field with the wrong type makes
+the schema invalid instead of being stringified into the story.
+
+Every command holds the same cross-process lock at
+`archive/fileorg/.fileorg.lock` until it finishes: mutating commands take an
+exclusive lock and read-only commands take a shared lock. This keeps compact
+readers from observing the interval between a sidecar append and schema
+replacement. Compact commits append and fsync the sidecar before atomically
+replacing the schema. If schema commit fails, fileorg restores the exact prior
+schema and sidecar bytes; a rollback failure is reported as an error and
+requires manual recovery from those files. Commands that regenerate a work
+view also restore the exact prior manifest/README bytes and remove paths they
+created. Failed adoption removes a new link/copy or moves a transferred source
+back to its original path before cleaning newly materialized paths.
+
+Operation IDs define the authoritative event order even when timestamps are
+equal. New semantic operations retain the narrative details needed by Markdown
+export:
+
+- `purpose_create`: title and description;
+- `attempt_create`: hypothesis;
+- `revision_create`: reason, action when supplied, selected slots, and parents;
+- `status`: entity, new status, reason, and explicit result when supplied;
+- `taskmaster_attach`: revision, task directory, and shape;
+- `adopt`: revision, slot, source/path, mode, and reason.
+
+Older schema-v2 operations may omit these added details. Export joins such
+events to their entity records and marks information that still cannot be
+recovered as not recorded; it does not invent narrative content.
+
+New narrative CLI scalars are single-line values. `purpose create` title and
+description, `attempt create` hypothesis, `revision create` reason/action,
+`status` reason/result, and `adopt` reason reject either CR or LF before any
+schema or managed-path mutation. Existing schema-v2 values containing line
+breaks remain readable and are normalized only in Markdown output.
 
 ## Purpose record
 
@@ -217,9 +275,21 @@ python /path/to/fileorg.py --root /project revision create \
   --format json
 ```
 
-Invalid taskmaster input aborts before any revision schema, slot directory, or
-work view is created. Standalone attach remains available for an existing
-revision:
+Before any revision schema, slot directory, manifest, or work view is changed,
+fileorg mirrors taskmaster's shape detection order: `EPIC.md` selects `epic`;
+otherwise a `SPEC.md` `**Shape**` marker selects its decoded value; otherwise
+`batch/BATCH.md` selects `batch`; otherwise the shape is `single-full`.
+Requested fileorg shape `single` accepts detected `single-full` and legacy
+`single`; `batch` and `epic` must match exactly. After the shape matches,
+fileorg validates the active truth: `single` and `batch` use `TODO.csv`, while
+`epic` uses `SUBTASKS.csv`. The active CSV must be readable with the standard
+CSV parser and have unique, non-empty header columns containing `id`, `status`,
+and either `task` or `title`. Missing or wrong-shape active truth, empty or
+duplicate headers, missing required columns, and read or parse failures abort
+visibly. Internal active-truth symlinks are allowed only when
+`resolve(strict=True)` keeps their target inside the resolved task directory;
+broken or escaping links fail. Standalone attach applies the same validation
+to an existing revision:
 
 ```bash
 python /path/to/fileorg.py --root /project taskmaster attach \
@@ -239,6 +309,12 @@ The revision record then includes:
   }
 }
 ```
+
+Taskmaster may generate a human-readable `STORY.md` from `SPEC.md`, its truth
+CSV, and `PROGRESS.md`. That file is a derived review view, not task truth, so it
+is intentionally omitted from `truth_files`. Detailed task execution belongs to
+taskmaster; file-organize records every other recognized truth file, the
+attachment, and the physical work history.
 
 ## Commands
 
@@ -323,11 +399,33 @@ Export the current schema truth as a stable Markdown story on stdout:
 python /path/to/fileorg.py --root /project export markdown
 ```
 
-The story is grouped by purpose, attempt, and revision creation time and shows
-Goal, Hypothesis, Why, Action, explicit Result/status, selected slots, and any
-taskmaster attachment. A missing result is shown as not recorded; it is never
-inferred from status or prose. Compact schemas validate the JSONL operations
-sidecar while keeping `organize.schema` revision records as narrative truth.
+The story starts with a global Timeline ordered by contiguous operation IDs. It
+includes semantic creation events, status transitions and their decision
+reasons/results, taskmaster attachments, adopted artifacts, and revision-parent
+lineage. Technical `init` and `materialize` operations are omitted. The existing
+purpose -> attempt -> revision current-state snapshot follows the Timeline and
+shows Goal, Hypothesis, Why, Action, latest explicit Result/status, selected
+slots, and taskmaster attachment. A missing result remains visibly not recorded;
+it is never inferred from status or prose.
+
+Embedded schemas read Timeline events from `organize.schema`; compact schemas
+read and validate `organize.operations.jsonl`. Both representations produce the
+same Markdown ordering and content without creating a second story truth file.
+
+Export treats schema strings as untrusted presentation data. It normalizes CR/LF
+to spaces, escapes Markdown punctuation and raw HTML in prose/headings, and uses
+a delimiter long enough to contain backticks safely in inline code spans. Lists
+or objects in narrative positions render only an invalid-value marker; their
+contents are not stringified. Before rendering, it replaces these credential
+forms with the literal `[REDACTED]` marker:
+
+- `Bearer VALUE`;
+- `token`, `api_key`/`api-key`, `password`, or `secret` assignments using `:`
+  or `=`, including quoted JSON-like keys and values;
+- `--token`, `--api-key`/`--api_key`, `--password`, or `--secret` option values.
+
+Redaction is a deterministic export guard, not permission to store credentials
+in schema truth.
 
 Validate:
 
@@ -341,6 +439,8 @@ python /path/to/fileorg.py --root /project check --strict
 
 - missing slot directories;
 - missing or non-fileorg manifests;
+- manifest content that differs from the complete schema-derived view, ignoring
+  only `generated_at`;
 - broken `work/` symlinks;
 - unmanaged revision directories under managed slot roots;
 - forbidden top-level roots such as `outputs/`, `benchmark_outputs/`,

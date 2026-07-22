@@ -38,6 +38,8 @@ purpose -> attempt -> revision -> slot
 6. Run `fileorg check --strict` after managed path changes and before reporting completion.
 7. Never loop over slots with repeated `path --slot` calls. Query all registered
    slots, or repeat `--slot` values in one read-only call.
+8. Keep all narrative CLI values on one line. The CLI rejects CR/LF in titles,
+   descriptions, hypotheses, reasons, actions, and results.
 
 ## Required Workflow
 
@@ -126,9 +128,25 @@ work_json=$(python "$CLI" --root /project revision create "$attempt" initial_tri
 
 The CLI records detected taskmaster truth files (`SPEC.md`, `TODO.csv`,
 `PROGRESS.md`, `EPIC.md`, `SUBTASKS.csv`, batch files) in the generated
-`manifest.json`. Missing task directories or truth files abort creation without
-leaving revision paths or schema state. Use standalone `taskmaster attach` only
-when attaching an already existing revision.
+`manifest.json`. It validates the active truth before allocating any revision
+paths. Shape detection mirrors taskmaster: `EPIC.md` wins; otherwise a
+`SPEC.md` `**Shape**` value wins; otherwise `batch/BATCH.md` means Batch; the
+default is `single-full`. Requested `single` accepts detected `single-full` or
+legacy `single`; other requested shapes must match exactly. Single and Batch
+require `TODO.csv`; Epic requires `SUBTASKS.csv`. The active CSV header must
+have unique, non-empty columns including `id`, `status`, and either `task` or
+`title`. Missing, unreadable, malformed, or wrong-shape truth aborts without
+leaving revision paths or schema state. The active truth may be an internal
+symlink, but its strict resolved target must remain inside the resolved task
+directory; broken or escaping links fail. Other recognized truth files remain
+recorded, while generated `STORY.md` remains excluded. Use standalone
+`taskmaster attach` only when attaching an already existing revision.
+
+Keep detailed execution facts in taskmaster with one `tm record` call per
+meaningful attempt, then generate its human-readable task narrative with
+`tm story --output STORY.md`. `STORY.md` is a derived view and is deliberately
+excluded from file-organize `truth_files`; file-organize continues to own only
+the physical work timeline and taskmaster attachment pointer.
 
 ## Status and Strategy Changes
 
@@ -192,8 +210,14 @@ stdout when a human-readable review is needed:
 python "$CLI" --root /project export markdown
 ```
 
-The export reads `organize.schema` (and validates the compact operations sidecar
-when present); do not maintain a separate hand-written story as project truth.
+The export reads the append-only operation history from `organize.schema` or its
+compact JSONL sidecar. Its Timeline preserves goal, attempt, and work creation;
+status transitions with reasons and results; taskmaster attachment; adoption;
+and parent-revision lineage in operation-ID order. Low-level init/materialize
+events are omitted. A hierarchical current-state snapshot follows the Timeline.
+Legacy text is safely single-lined and Markdown/HTML-escaped; common Bearer and
+named credential values are replaced with `[REDACTED]`. Do not maintain a
+separate hand-written story as project truth.
 
 ## Reference
 

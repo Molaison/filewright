@@ -9,7 +9,9 @@ hand-writing managed directory names.
 from __future__ import annotations
 
 import argparse
+import csv
 import fcntl
+import html
 import json
 import os
 import re
@@ -71,6 +73,26 @@ REVISION_STATUSES = {
     "superseded",
     "abandoned",
     "archived",
+}
+
+SEMANTIC_OPERATION_STRING_FIELDS: dict[str, tuple[str, ...]] = {
+    "purpose_create": ("purpose", "title", "description"),
+    "attempt_create": ("purpose", "attempt", "hypothesis"),
+    "revision_create": ("revision", "type", "reason", "action"),
+    "status": ("entity", "status", "reason", "result"),
+    "taskmaster_attach": ("revision", "task_dir", "shape"),
+    "adopt": (
+        "revision",
+        "slot",
+        "source",
+        "path",
+        "mode",
+        "reason",
+        "adopted_at",
+    ),
+}
+SEMANTIC_OPERATION_STRING_LIST_FIELDS: dict[str, tuple[str, ...]] = {
+    "revision_create": ("slots", "parents"),
 }
 
 AGENTS_START = "<!-- file-organize:start -->"
@@ -154,6 +176,11 @@ def validate_base_slug(label: str, value: str) -> None:
         )
 
 
+def validate_narrative_scalar(label: str, value: str | None) -> None:
+    if value is not None and ("\r" in value or "\n" in value):
+        fail(f"{label} must be one line; CR/LF are not allowed.")
+
+
 def validate_purpose_id(value: str) -> None:
     if not PURPOSE_ID_RE.fullmatch(value):
         fail(f"purpose id must look like 001_slug; got {value!r}.")
@@ -189,34 +216,52 @@ def empty_schema(root: Path) -> dict[str, Any]:
 
 
 def atomic_write_json(path: Path, data: dict[str, Any]) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
     encoded = json.dumps(data, indent=2, sort_keys=True) + "\n"
-    with tempfile.NamedTemporaryFile(
-        "w", encoding="utf-8", dir=str(path.parent), delete=False
-    ) as handle:
-        handle.write(encoded)
-        temp_name = handle.name
-    Path(temp_name).replace(path)
+    atomic_write_bytes(path, encoded.encode("utf-8"))
+
+
+def fsync_directory(path: Path) -> None:
+    descriptor = os.open(path, os.O_RDONLY)
+    try:
+        os.fsync(descriptor)
+    finally:
+        os.close(descriptor)
 
 
 def atomic_write_bytes(path: Path, data: bytes) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    with tempfile.NamedTemporaryFile("wb", dir=str(path.parent), delete=False) as handle:
-        handle.write(data)
-        handle.flush()
-        os.fsync(handle.fileno())
-        temp_name = handle.name
-    Path(temp_name).replace(path)
+    temp_path: Path | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            "wb", dir=str(path.parent), delete=False
+        ) as handle:
+            temp_path = Path(handle.name)
+            handle.write(data)
+            handle.flush()
+            os.fsync(handle.fileno())
+        temp_path.replace(path)
+        fsync_directory(path.parent)
+    except Exception as exc:
+        try:
+            if temp_path is not None and temp_path.exists():
+                temp_path.unlink()
+        except OSError as cleanup_exc:
+            raise OSError(
+                f"atomic write failed ({exc}); temporary file cleanup failed: "
+                f"{cleanup_exc}"
+            ) from exc
+        raise
 
 
 @contextmanager
-def fileorg_lock(root: Path):
-    """Serialize mutating CLI commands for one project root."""
+def fileorg_lock(root: Path, *, exclusive: bool):
+    """Hold one project lock for a complete read-only or mutating command."""
     lock_path = root / ARCHIVE_ROOT / LOCK_NAME
     try:
         lock_path.parent.mkdir(parents=True, exist_ok=True)
         handle = lock_path.open("a+", encoding="utf-8")
-        fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
+        mode = fcntl.LOCK_EX if exclusive else fcntl.LOCK_SH
+        fcntl.flock(handle.fileno(), mode)
     except OSError as exc:
         fail(f"Cannot acquire fileorg lock {lock_path}: {exc}")
     try:
@@ -275,9 +320,29 @@ def validate_operation_records(records: list[Any], source: str) -> None:
                 f"{source}:{index} operation id {record.get('id')!r} "
                 f"!= expected {expected_id!r}."
             )
+        if not isinstance(record.get("timestamp"), str):
+            fail(f"{source}:{index} operation timestamp must be a string.")
+        operation = record.get("operation")
+        if not isinstance(operation, str):
+            fail(f"{source}:{index} operation name must be a string.")
+        for field in SEMANTIC_OPERATION_STRING_FIELDS.get(operation, ()):
+            if field in record and not isinstance(record[field], str):
+                fail(
+                    f"{source}:{index} {operation}.{field} must be a string."
+                )
+        for field in SEMANTIC_OPERATION_STRING_LIST_FIELDS.get(operation, ()):
+            if field not in record:
+                continue
+            value = record[field]
+            if not isinstance(value, list) or not all(
+                isinstance(item, str) for item in value
+            ):
+                fail(
+                    f"{source}:{index} {operation}.{field} must be an array of strings."
+                )
 
 
-def validate_compact_operations(root: Path, count: int) -> None:
+def read_compact_operations(root: Path, count: int) -> list[dict[str, Any]]:
     path = operations_sidecar_path(root)
     if not path.is_file():
         fail(f"compact {SCHEMA_NAME} is missing {OPERATIONS_SIDECAR_NAME}.")
@@ -297,6 +362,19 @@ def validate_compact_operations(root: Path, count: int) -> None:
             f"{SCHEMA_NAME} operation_count {count} does not match "
             f"{OPERATIONS_SIDECAR_NAME} records {len(records)}."
         )
+    return records
+
+
+def validate_compact_operations(root: Path, count: int) -> None:
+    read_compact_operations(root, count)
+
+
+def read_operation_records(root: Path, data: dict[str, Any]) -> list[dict[str, Any]]:
+    if operation_storage(data) == "embedded":
+        records = data["operations"]
+        validate_operation_records(records, f"{SCHEMA_NAME} operations")
+        return records
+    return read_compact_operations(root, data["operation_count"])
 
 
 def read_schema(root: Path) -> dict[str, Any]:
@@ -476,7 +554,7 @@ def write_agents_notice(root: Path) -> None:
             updated = text.rstrip() + "\n\n" + block
     else:
         updated = "# Project Agent Instructions\n\n" + block
-    path.write_text(updated, encoding="utf-8")
+    atomic_write_bytes(path, updated.encode("utf-8"))
 
 
 def ensure_relative_to_root(root: Path, path: Path) -> Path:
@@ -596,17 +674,111 @@ def taskmaster_truth_files(root: Path, task_dir_rel: str) -> list[str]:
     return [name for name in names if (task_dir / name).is_file()]
 
 
+def validate_taskmaster_truth_csv(path: Path) -> None:
+    try:
+        with path.open("r", encoding="utf-8", newline="") as handle:
+            header = next(csv.reader(handle, strict=True), None)
+    except (OSError, UnicodeError, csv.Error) as exc:
+        fail(f"Cannot read taskmaster truth CSV {path}: {exc}")
+    if not header:
+        fail(f"Taskmaster truth CSV has no header: {path}")
+    if any(not field.strip() for field in header):
+        fail(f"Taskmaster truth CSV has an empty header column: {path}")
+    duplicates = sorted({field for field in header if header.count(field) > 1})
+    if duplicates:
+        fail(f"Taskmaster truth CSV has duplicate header columns {duplicates}: {path}")
+    missing = sorted({"id", "status"} - set(header))
+    if missing:
+        fail(f"Taskmaster truth CSV is missing required columns {missing}: {path}")
+    if "task" not in header and "title" not in header:
+        fail(
+            "Taskmaster truth CSV is missing task label column 'task' or "
+            f"'title': {path}"
+        )
+
+
+def resolve_taskmaster_active_truth(task_dir: Path, name: str) -> Path:
+    candidate = task_dir / name
+    try:
+        resolved_task_dir = task_dir.resolve(strict=True)
+        resolved = candidate.resolve(strict=True)
+    except (OSError, RuntimeError) as exc:
+        fail(f"Cannot resolve taskmaster active truth {candidate}: {exc}")
+    try:
+        resolved.relative_to(resolved_task_dir)
+    except ValueError:
+        fail(
+            f"Taskmaster active truth {candidate} escapes taskmaster task "
+            f"directory {resolved_task_dir}."
+        )
+    if not resolved.is_file():
+        fail(f"Taskmaster active truth is not a file: {candidate}")
+    return resolved
+
+
+def detected_taskmaster_shape(task_dir: Path) -> str:
+    if (task_dir / "EPIC.md").is_file():
+        return "epic"
+    spec = task_dir / "SPEC.md"
+    if spec.is_file():
+        try:
+            spec_text = spec.read_text(encoding="utf-8")
+        except (OSError, UnicodeError) as exc:
+            fail(f"Cannot read taskmaster shape from {spec}: {exc}")
+        match = re.search(
+            r"^- \*\*Shape\*\*: `(?P<shape>[^`]+)`\s*$",
+            spec_text,
+            re.MULTILINE,
+        )
+        if match:
+            return html.unescape(match.group("shape"))
+    if (task_dir / "batch" / "BATCH.md").is_file():
+        return "batch"
+    return "single-full"
+
+
+def validate_taskmaster_shape(task_dir: Path, requested_shape: str) -> None:
+    accepted = {
+        "single": {"single-full", "single"},
+        "batch": {"batch"},
+        "epic": {"epic"},
+    }
+    if requested_shape not in accepted:
+        fail(f"Unsupported taskmaster shape: {requested_shape!r}")
+    detected_shape = detected_taskmaster_shape(task_dir)
+    if detected_shape not in accepted[requested_shape]:
+        fail(
+            f"Requested taskmaster shape {requested_shape!r} does not match "
+            f"detected shape {detected_shape!r} in {task_dir}."
+        )
+
+
 def taskmaster_attachment(root: Path, task_dir: str, shape: str) -> dict[str, Any]:
     task_dir_path = root / task_dir if not Path(task_dir).is_absolute() else Path(task_dir)
     task_dir_rel = str(ensure_relative_to_root(root, task_dir_path))
     if not (root / task_dir_rel).is_dir():
         fail(f"taskmaster task directory does not exist: {root / task_dir_rel}")
+    validate_taskmaster_shape(root / task_dir_rel, shape)
     truth_files = taskmaster_truth_files(root, task_dir_rel)
+    task_dir_path = root / task_dir_rel
+    active_truth = "SUBTASKS.csv" if shape == "epic" else "TODO.csv"
     if not truth_files:
+        if (task_dir_path / active_truth).is_symlink():
+            resolve_taskmaster_active_truth(task_dir_path, active_truth)
         fail(
             f"No taskmaster truth files found under {task_dir_rel}; expected "
             "TODO.csv, SPEC.md, EPIC.md, or SUBTASKS.csv."
         )
+    if active_truth not in truth_files:
+        if (task_dir_path / active_truth).is_symlink():
+            resolve_taskmaster_active_truth(task_dir_path, active_truth)
+        detected = ", ".join(truth_files)
+        fail(
+            f"Taskmaster shape {shape!r} requires active truth {active_truth}; "
+            f"detected: {detected}."
+        )
+    active_truth_path = resolve_taskmaster_active_truth(task_dir_path, active_truth)
+    validate_taskmaster_truth_csv(active_truth_path)
     return {
         "task_dir": task_dir_rel,
         "shape": shape,
@@ -668,7 +840,7 @@ def write_revision_readme(root: Path, revision: dict[str, Any]) -> None:
         "Slot links:\n"
         + "".join(f"- `{slot}` -> `{rel}`\n" for slot, rel in revision["slots"].items())
     )
-    path.write_text(text, encoding="utf-8")
+    atomic_write_bytes(path, text.encode("utf-8"))
 
 
 def materialize_revision(root: Path, data: dict[str, Any], revision: dict[str, Any]) -> None:
@@ -689,6 +861,82 @@ def materialize_revision(root: Path, data: dict[str, Any], revision: dict[str, A
     manifest = build_manifest(root, data, revision)
     atomic_write_json(work_dir / "manifest.json", manifest)
     write_revision_readme(root, revision)
+
+
+def path_exists(path: Path) -> bool:
+    return path.exists() or path.is_symlink()
+
+
+def snapshot_revision_materializations(
+    root: Path,
+    revisions: list[dict[str, Any]],
+) -> tuple[dict[Path, bool], dict[Path, bytes | None]]:
+    path_states: dict[Path, bool] = {}
+    file_states: dict[Path, bytes | None] = {}
+    for revision in revisions:
+        work_dir = root / revision["work_path"]
+        for path in [
+            work_dir,
+            *(root / rel for rel in revision["slots"].values()),
+            *(work_dir / slot for slot in revision["slots"]),
+        ]:
+            current = path
+            while current != root:
+                path_states.setdefault(current, path_exists(current))
+                current = current.parent
+        for name in ("manifest.json", "README.md"):
+            path = work_dir / name
+            file_states.setdefault(path, file_snapshot(path))
+    return path_states, file_states
+
+
+def rollback_revision_materializations(
+    snapshot: tuple[dict[Path, bool], dict[Path, bytes | None]],
+) -> list[str]:
+    path_states, file_states = snapshot
+    errors: list[str] = []
+    for path, state in file_states.items():
+        try:
+            restore_file_snapshot(path, state)
+        except Exception as exc:
+            errors.append(f"{path}: {exc}")
+    new_paths = [path for path, existed_before in path_states.items() if not existed_before]
+    for path in sorted(new_paths, key=lambda item: len(item.parts), reverse=True):
+        if not path_exists(path):
+            continue
+        try:
+            if path.is_symlink() or path.is_file():
+                path.unlink()
+            else:
+                path.rmdir()
+        except OSError as exc:
+            errors.append(f"{path}: {exc}")
+    return errors
+
+
+def raise_transaction_failure(label: str, exc: Exception, rollback_errors: list[str]) -> None:
+    if rollback_errors:
+        fail(
+            f"{label} failed ({exc}); rollback failed: "
+            + "; ".join(rollback_errors)
+        )
+    if isinstance(exc, FileorgError):
+        raise exc
+    fail(f"{label} failed and prior files were restored: {exc}")
+
+
+@contextmanager
+def revision_materialization_transaction(
+    root: Path,
+    revisions: list[dict[str, Any]],
+    label: str,
+):
+    snapshot = snapshot_revision_materializations(root, revisions)
+    try:
+        yield
+    except Exception as exc:
+        rollback_errors = rollback_revision_materializations(snapshot)
+        raise_transaction_failure(label, exc, rollback_errors)
 
 
 def cmd_init(args: argparse.Namespace) -> int:
@@ -734,6 +982,8 @@ def cmd_init(args: argparse.Namespace) -> int:
 def cmd_purpose_create(args: argparse.Namespace) -> int:
     root = resolve_root(args.root)
     validate_base_slug("purpose slug", args.slug)
+    validate_narrative_scalar("purpose title", args.title)
+    validate_narrative_scalar("purpose description", args.description)
     data = read_schema(root)
     number = next_number(list(data["purposes"].values()), 3)
     pid = purpose_id(number, args.slug)
@@ -749,7 +999,13 @@ def cmd_purpose_create(args: argparse.Namespace) -> int:
         "attempt_ids": [],
     }
     data["purposes"][pid] = record
-    add_operation(data, "purpose_create", purpose=pid)
+    add_operation(
+        data,
+        "purpose_create",
+        purpose=pid,
+        title=record["title"],
+        description=record["description"],
+    )
     write_schema(root, data)
     print(pid)
     return 0
@@ -767,6 +1023,7 @@ def cmd_purpose_list(args: argparse.Namespace) -> int:
 def cmd_attempt_create(args: argparse.Namespace) -> int:
     root = resolve_root(args.root)
     validate_base_slug("attempt slug", args.slug)
+    validate_narrative_scalar("attempt hypothesis", args.hypothesis)
     data = read_schema(root)
     purpose = get_purpose(data, args.purpose)
     existing = [data["attempts"][aid] for aid in purpose.get("attempt_ids", [])]
@@ -787,7 +1044,13 @@ def cmd_attempt_create(args: argparse.Namespace) -> int:
     data["attempts"][aid] = record
     purpose["attempt_ids"].append(aid)
     purpose["updated_at"] = now()
-    add_operation(data, "attempt_create", purpose=args.purpose, attempt=aid)
+    add_operation(
+        data,
+        "attempt_create",
+        purpose=args.purpose,
+        attempt=aid,
+        hypothesis=record["hypothesis"],
+    )
     write_schema(root, data)
     print(aid)
     return 0
@@ -802,22 +1065,6 @@ def cmd_attempt_list(args: argparse.Namespace) -> int:
         if record["purpose"] == args.purpose:
             print(f"{aid}\t{record['status']}\t{record['hypothesis']}")
     return 0
-
-
-def remove_new_revision_paths(paths: list[tuple[Path, bool]]) -> None:
-    errors: list[str] = []
-    for path, existed_before in paths:
-        if existed_before or not (path.exists() or path.is_symlink()):
-            continue
-        try:
-            if path.is_symlink() or path.is_file():
-                path.unlink()
-            else:
-                shutil.rmtree(path)
-        except OSError as exc:
-            errors.append(f"{path}: {exc}")
-    if errors:
-        fail("revision rollback failed: " + "; ".join(errors))
 
 
 def path_output(root: Path, relative_path: str) -> dict[str, str]:
@@ -852,6 +1099,8 @@ def revision_creation_output(root: Path, record: dict[str, Any]) -> dict[str, An
 def cmd_revision_create(args: argparse.Namespace) -> int:
     root = resolve_root(args.root)
     validate_base_slug("revision slug", args.slug)
+    validate_narrative_scalar("revision reason", args.reason)
+    validate_narrative_scalar("revision action", args.action)
     if args.format == "json" and (args.action is None or args.slot is None):
         fail("--format json requires --action and at least one --slot.")
     if args.action is not None and not args.action.strip():
@@ -906,17 +1155,15 @@ def cmd_revision_create(args: argparse.Namespace) -> int:
     if args.action is not None:
         record["action"] = args.action
         record["result"] = None
-    new_paths = [
-        (root / rel, (root / rel).exists() or (root / rel).is_symlink())
-        for rel in [*slots.values(), record["work_path"]]
-    ]
     data["revisions"][rid] = record
     attempt_record["revision_ids"].append(rid)
     attempt_record["updated_at"] = now()
     operation_details = {
         "revision": rid,
         "type": args.type,
+        "reason": args.reason,
         "slots": list(slots),
+        "parents": parents,
     }
     if args.action is not None:
         operation_details["action"] = args.action
@@ -929,12 +1176,9 @@ def cmd_revision_create(args: argparse.Namespace) -> int:
             task_dir=taskmaster["task_dir"],
             shape=taskmaster["shape"],
         )
-    try:
+    with revision_materialization_transaction(root, [record], "revision creation"):
         materialize_revision(root, data, record)
         write_schema(root, data)
-    except Exception:
-        remove_new_revision_paths(new_paths)
-        raise
     if args.format == "json":
         print(json.dumps(revision_creation_output(root, record), sort_keys=True))
     else:
@@ -1004,15 +1248,18 @@ def cmd_materialize(args: argparse.Namespace) -> int:
     purpose, attempt, revision = split_revision_ref(args.revision_ref)
     data = read_schema(root)
     record = get_revision(data, purpose, attempt, revision)
-    materialize_revision(root, data, record)
-    add_operation(data, "materialize", revision=record["id"])
-    write_schema(root, data)
+    with revision_materialization_transaction(root, [record], "materialize"):
+        materialize_revision(root, data, record)
+        add_operation(data, "materialize", revision=record["id"])
+        write_schema(root, data)
     print(str(root / record["work_path"]))
     return 0
 
 
 def cmd_status(args: argparse.Namespace) -> int:
     root = resolve_root(args.root)
+    validate_narrative_scalar("status reason", args.reason)
+    validate_narrative_scalar("status result", args.result)
     data = read_schema(root)
     parts = args.ref.strip("/").split("/")
     if len(parts) == 1:
@@ -1048,9 +1295,24 @@ def cmd_status(args: argparse.Namespace) -> int:
         operation_details["result"] = args.result
     record.setdefault("status_history", []).append(status_event)
     add_operation(data, "status", **operation_details)
-    if entity_type == "revision":
-        materialize_revision(root, data, record)
-    write_schema(root, data)
+    if entity_type == "purpose":
+        affected_revisions = [
+            revision
+            for revision in data["revisions"].values()
+            if revision["purpose"] == record["id"]
+        ]
+    elif entity_type == "attempt":
+        affected_revisions = [
+            revision
+            for revision in data["revisions"].values()
+            if revision["attempt_id"] == record["id"]
+        ]
+    else:
+        affected_revisions = [record]
+    with revision_materialization_transaction(root, affected_revisions, "status update"):
+        for affected_revision in affected_revisions:
+            materialize_revision(root, data, affected_revision)
+        write_schema(root, data)
     print(args.ref)
     return 0
 
@@ -1070,8 +1332,9 @@ def cmd_taskmaster_attach(args: argparse.Namespace) -> int:
         task_dir=attachment["task_dir"],
         shape=args.shape,
     )
-    materialize_revision(root, data, record)
-    write_schema(root, data)
+    with revision_materialization_transaction(root, [record], "taskmaster attach"):
+        materialize_revision(root, data, record)
+        write_schema(root, data)
     print(str(root / record["work_path"] / "manifest.json"))
     return 0
 
@@ -1084,8 +1347,38 @@ def copy_tree_or_file(source: Path, dest: Path) -> None:
         shutil.copy2(source, dest)
 
 
+def remove_created_path(path: Path) -> None:
+    if not path_exists(path):
+        return
+    if path.is_symlink() or path.is_file():
+        path.unlink()
+    else:
+        shutil.rmtree(path)
+
+
+def rollback_adopt_transfer(mode: str, source: Path, dest: Path) -> list[str]:
+    errors: list[str] = []
+    try:
+        if mode in {"link", "copy"}:
+            remove_created_path(dest)
+        elif mode == "move":
+            source_exists = path_exists(source)
+            dest_exists = path_exists(dest)
+            if source_exists and dest_exists:
+                remove_created_path(dest)
+            elif dest_exists:
+                source.parent.mkdir(parents=True, exist_ok=True)
+                shutil.move(str(dest), str(source))
+            elif not source_exists:
+                fail(f"both adopt source and destination are missing: {source}, {dest}")
+    except Exception as exc:
+        errors.append(f"adopt transfer {dest} -> {source}: {exc}")
+    return errors
+
+
 def cmd_adopt(args: argparse.Namespace) -> int:
     root = resolve_root(args.root)
+    validate_narrative_scalar("adoption reason", args.reason)
     if args.slot not in SLOT_DIRS:
         fail(f"slot must be one of {', '.join(SLOT_DIRS)}; got {args.slot!r}.")
     purpose, attempt, revision = split_revision_ref(args.revision_ref)
@@ -1105,31 +1398,81 @@ def cmd_adopt(args: argparse.Namespace) -> int:
     dest = root / record["slots"][args.slot] / name
     if dest.exists() or dest.is_symlink():
         fail(f"adopt destination already exists: {dest}")
-    dest.parent.mkdir(parents=True, exist_ok=True)
-    if args.mode == "link":
-        dest.symlink_to(relative_symlink_target(dest, source))
-    elif args.mode == "copy":
-        copy_tree_or_file(source, dest)
-    elif args.mode == "move":
-        shutil.move(str(source), str(dest))
-    else:
-        fail(f"adopt mode must be link, copy, or move; got {args.mode!r}.")
-    dest_rel = str(dest.relative_to(root))
-    adopted = {
-        "slot": args.slot,
-        "source": source_rel,
-        "path": dest_rel,
-        "mode": args.mode,
-        "reason": args.reason,
-        "adopted_at": now(),
-    }
-    record.setdefault("adopted", []).append(adopted)
-    record["updated_at"] = now()
-    add_operation(data, "adopt", revision=record["id"], **adopted)
-    materialize_revision(root, data, record)
-    write_schema(root, data)
+    snapshot = snapshot_revision_materializations(root, [record])
+    try:
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        if args.mode == "link":
+            dest.symlink_to(relative_symlink_target(dest, source))
+        elif args.mode == "copy":
+            copy_tree_or_file(source, dest)
+        elif args.mode == "move":
+            shutil.move(str(source), str(dest))
+        else:
+            fail(f"adopt mode must be link, copy, or move; got {args.mode!r}.")
+        dest_rel = str(dest.relative_to(root))
+        adopted = {
+            "slot": args.slot,
+            "source": source_rel,
+            "path": dest_rel,
+            "mode": args.mode,
+            "reason": args.reason,
+            "adopted_at": now(),
+        }
+        record.setdefault("adopted", []).append(adopted)
+        record["updated_at"] = now()
+        add_operation(data, "adopt", revision=record["id"], **adopted)
+        materialize_revision(root, data, record)
+        write_schema(root, data)
+    except Exception as exc:
+        rollback_errors = rollback_adopt_transfer(args.mode, source, dest)
+        rollback_errors.extend(rollback_revision_materializations(snapshot))
+        raise_transaction_failure("adopt", exc, rollback_errors)
     print(str(dest))
     return 0
+
+
+BEARER_SECRET_RE = re.compile(
+    r"(?i)(\bBearer\s+)(?:\"[^\"\r\n]*\"|'[^'\r\n]*'|[^\s,;]+)"
+)
+ASSIGNED_SECRET_RE = re.compile(
+    r"(?i)([\"']?(?:token|api[_-]?key|password|secret)[\"']?\s*[:=]\s*)"
+    r"(?:\[REDACTED\]|\"[^\"\r\n]*\"|'[^'\r\n]*'|[^\s,;&}\]\r\n]+)"
+)
+FLAG_SECRET_RE = re.compile(
+    r"(?i)(--(?:token|api[-_]?key|password|secret)(?:\s*=\s*|\s+))"
+    r"(?:\[REDACTED\]|\"[^\"\r\n]*\"|'[^'\r\n]*'|[^\s,;]+)"
+)
+
+
+def redact_secrets(value: str) -> str:
+    value = BEARER_SECRET_RE.sub(lambda match: match.group(1) + "[REDACTED]", value)
+    value = FLAG_SECRET_RE.sub(lambda match: match.group(1) + "[REDACTED]", value)
+    return ASSIGNED_SECRET_RE.sub(
+        lambda match: match.group(1) + "[REDACTED]",
+        value,
+    )
+
+
+def story_scalar_text(value: Any) -> str:
+    if value is None:
+        return "not recorded"
+    if not isinstance(value, (str, int, float, bool)):
+        return "invalid non-scalar value"
+    return redact_secrets(re.sub(r"[\r\n]+", " ", str(value)))
+
+
+def markdown_text(value: Any) -> str:
+    escaped = html.escape(story_scalar_text(value), quote=False)
+    escaped = re.sub(r"([\\`*_\[\]|])", r"\\\1", escaped)
+    return escaped.replace(r"\[REDACTED\]", "[REDACTED]")
+
+
+def markdown_code(value: Any) -> str:
+    text = html.escape(story_scalar_text(value), quote=False)
+    runs = [len(run) for run in re.findall(r"`+", text)]
+    fence = "`" * (max(runs, default=0) + 1)
+    padding = " " if runs or text.startswith(" ") or text.endswith(" ") else ""
+    return f"{fence}{padding}{text}{padding}{fence}"
 
 
 def story_field(record: dict[str, Any], field: str) -> str:
@@ -1138,7 +1481,9 @@ def story_field(record: dict[str, Any], field: str) -> str:
     value = record[field]
     if value is None or (isinstance(value, str) and not value.strip()):
         return "_Not recorded yet._"
-    return str(value)
+    if not isinstance(value, (str, int, float, bool)):
+        return "_Invalid non-scalar value._"
+    return markdown_text(value)
 
 
 def record_sort_key(record: dict[str, Any]) -> tuple[str, int, str]:
@@ -1150,21 +1495,154 @@ def record_sort_key(record: dict[str, Any]) -> tuple[str, int, str]:
     )
 
 
-def render_markdown_story(data: dict[str, Any]) -> str:
-    lines = ["# File-organize Work Story", ""]
+def operation_story_field(
+    operation: dict[str, Any],
+    entity: dict[str, Any],
+    field: str,
+) -> str:
+    if field in operation:
+        return story_field(operation, field)
+    return story_field(entity, field)
+
+
+def entity_story_label(ref: str) -> str:
+    depth = len(ref.strip("/").split("/"))
+    return {1: "Goal", 2: "Attempt", 3: "Work"}.get(depth, "Entity")
+
+
+def story_event_header(operation: dict[str, Any], text: str) -> str:
+    timestamp = operation.get("timestamp", "not recorded")
+    operation_id = operation.get("id", "operation id not recorded")
+    return f"- {markdown_code(timestamp)} ({markdown_code(operation_id)}) {text}"
+
+
+def render_story_operation(
+    data: dict[str, Any],
+    operation: dict[str, Any],
+) -> list[str]:
+    kind = operation.get("operation")
+    if kind == "purpose_create":
+        purpose_id_value = str(operation.get("purpose", "unknown purpose"))
+        purpose_value = data["purposes"].get(purpose_id_value, {})
+        purpose = purpose_value if isinstance(purpose_value, dict) else {}
+        title = operation.get("title", purpose.get("title", purpose_id_value))
+        lines = [
+            story_event_header(
+                operation,
+                f"Goal created: **{markdown_text(title)}** "
+                f"({markdown_code(purpose_id_value)})",
+            )
+        ]
+        description = operation.get("description", purpose.get("description"))
+        if description:
+            lines.append(f"  - Description: {markdown_text(description)}")
+        return lines
+    if kind == "attempt_create":
+        attempt_id_value = str(operation.get("attempt", "unknown attempt"))
+        attempt_value = data["attempts"].get(attempt_id_value, {})
+        attempt = attempt_value if isinstance(attempt_value, dict) else {}
+        return [
+            story_event_header(
+                operation,
+                f"Attempt created: {markdown_code(attempt_id_value)}",
+            ),
+            f"  - Hypothesis: {operation_story_field(operation, attempt, 'hypothesis')}",
+        ]
+    if kind == "revision_create":
+        revision_id_value = str(operation.get("revision", "unknown revision"))
+        revision_value = data["revisions"].get(revision_id_value, {})
+        revision = revision_value if isinstance(revision_value, dict) else {}
+        lines = [
+            story_event_header(
+                operation,
+                f"Work created: {markdown_code(revision_id_value)}",
+            ),
+            f"  - Why: {operation_story_field(operation, revision, 'reason')}",
+            f"  - Action: {operation_story_field(operation, revision, 'action')}",
+        ]
+        parents = operation.get("parents", revision.get("parents", []))
+        if parents:
+            lines.append(
+                "  - Parents: " + ", ".join(markdown_code(parent) for parent in parents)
+            )
+        slots = operation.get("slots", list(revision.get("slots", {})))
+        if slots:
+            lines.append(
+                "  - Slots: " + ", ".join(markdown_code(slot) for slot in slots)
+            )
+        return lines
+    if kind == "status":
+        entity_ref = str(operation.get("entity", "unknown entity"))
+        status = operation.get("status", "unknown")
+        lines = [
+            story_event_header(
+                operation,
+                f"{entity_story_label(entity_ref)} status: "
+                f"{markdown_code(entity_ref)} -> {markdown_code(status)}",
+            ),
+            f"  - Reason: {story_field(operation, 'reason')}",
+        ]
+        if "result" in operation:
+            lines.append(f"  - Result: {story_field(operation, 'result')}")
+        return lines
+    if kind == "taskmaster_attach":
+        revision_id_value = str(operation.get("revision", "unknown revision"))
+        return [
+            story_event_header(
+                operation,
+                f"Taskmaster attached to Work {markdown_code(revision_id_value)}",
+            ),
+            f"  - Task: {markdown_code(operation.get('task_dir', 'not recorded'))}",
+            f"  - Shape: {markdown_code(operation.get('shape', 'not recorded'))}",
+        ]
+    if kind == "adopt":
+        revision_id_value = str(operation.get("revision", "unknown revision"))
+        lines = [
+            story_event_header(
+                operation,
+                f"Artifact adopted into Work {markdown_code(revision_id_value)}",
+            ),
+            f"  - Slot: {markdown_code(operation.get('slot', 'not recorded'))}",
+            f"  - Path: {markdown_code(operation.get('path', 'not recorded'))}",
+            f"  - Mode: {markdown_code(operation.get('mode', 'not recorded'))}",
+            f"  - Why: {story_field(operation, 'reason')}",
+        ]
+        if operation.get("source"):
+            lines.append(f"  - Source: {markdown_code(operation['source'])}")
+        return lines
+    return []
+
+
+def render_markdown_story(
+    data: dict[str, Any],
+    operations: list[dict[str, Any]],
+) -> str:
+    lines = ["# File-organize Work Story", "", "## Timeline", ""]
+    rendered_events = 0
+    for operation in operations:
+        event_lines = render_story_operation(data, operation)
+        if not event_lines:
+            continue
+        lines.extend(event_lines)
+        rendered_events += 1
+    if rendered_events == 0:
+        lines.append("_No semantic work events recorded._")
+    lines.extend(["", "---", ""])
     purposes = sorted(data["purposes"].values(), key=record_sort_key)
     if not purposes:
-        return "# File-organize Work Story\n\n_No purposes recorded._\n"
+        lines.append("_No purposes recorded._")
+        return "\n".join(lines).rstrip() + "\n"
     for purpose in purposes:
         lines.extend(
             [
-                f"## Goal: {purpose['title']} (`{purpose['id']}`)",
+                f"## Goal: {markdown_text(purpose.get('title', 'not recorded'))} "
+                f"({markdown_code(purpose.get('id', 'not recorded'))})",
                 "",
-                f"- Status: `{purpose['status']}`",
+                f"- Status: {markdown_code(purpose.get('status', 'not recorded'))}",
             ]
         )
         if purpose.get("description"):
-            lines.append(f"- Description: {purpose['description']}")
+            lines.append(f"- Description: {markdown_text(purpose['description'])}")
         lines.append("")
         attempts = sorted(
             (
@@ -1180,10 +1658,10 @@ def render_markdown_story(data: dict[str, Any]) -> str:
         for attempt in attempts:
             lines.extend(
                 [
-                    f"### Attempt: `{attempt['id']}`",
+                    f"### Attempt: {markdown_code(attempt.get('id', 'not recorded'))}",
                     "",
                     f"- Hypothesis: {story_field(attempt, 'hypothesis')}",
-                    f"- Status: `{attempt['status']}`",
+                    f"- Status: {markdown_code(attempt.get('status', 'not recorded'))}",
                     "",
                 ]
             )
@@ -1201,31 +1679,43 @@ def render_markdown_story(data: dict[str, Any]) -> str:
             for revision in revisions:
                 lines.extend(
                     [
-                        f"#### Work: `{revision['id']}`",
+                        f"#### Work: {markdown_code(revision.get('id', 'not recorded'))}",
                         "",
-                        f"- Created: `{revision.get('created_at', 'not recorded')}`",
-                        f"- Type: `{revision['type']}`",
-                        f"- Status: `{revision['status']}`",
+                        f"- Created: {markdown_code(revision.get('created_at', 'not recorded'))}",
+                        f"- Type: {markdown_code(revision.get('type', 'not recorded'))}",
+                        f"- Status: {markdown_code(revision.get('status', 'not recorded'))}",
                         f"- Why: {story_field(revision, 'reason')}",
                         f"- Action: {story_field(revision, 'action')}",
                         f"- Result: {story_field(revision, 'result')}",
                     ]
                 )
                 slots = revision.get("slots", {})
-                if slots:
+                if isinstance(slots, dict) and slots:
                     lines.append("- Slots:")
                     for slot in SLOT_DIRS:
                         if slot in slots:
-                            lines.append(f"  - `{slot}`: `{slots[slot]}`")
+                            lines.append(
+                                f"  - {markdown_code(slot)}: {markdown_code(slots[slot])}"
+                            )
+                elif slots:
+                    lines.append("- Slots: _Invalid non-object value._")
                 else:
                     lines.append("- Slots: _None registered._")
                 taskmaster = revision.get("taskmaster")
-                if taskmaster:
-                    truth = ", ".join(f"`{name}`" for name in taskmaster["truth_files"])
+                if isinstance(taskmaster, dict) and taskmaster:
+                    truth_files = taskmaster.get("truth_files", [])
+                    if isinstance(truth_files, list):
+                        truth = ", ".join(markdown_code(name) for name in truth_files)
+                    else:
+                        truth = "_Invalid non-array value._"
                     lines.append(
-                        f"- Taskmaster: `{taskmaster['task_dir']}` "
-                        f"(shape: `{taskmaster['shape']}`; truth: {truth})"
+                        f"- Taskmaster: "
+                        f"{markdown_code(taskmaster.get('task_dir', 'not recorded'))} "
+                        f"(shape: {markdown_code(taskmaster.get('shape', 'not recorded'))}; "
+                        f"truth: {truth})"
                     )
+                elif taskmaster:
+                    lines.append("- Taskmaster: _Invalid non-object value._")
                 else:
                     lines.append("- Taskmaster: _Not attached._")
                 lines.append("")
@@ -1235,7 +1725,8 @@ def render_markdown_story(data: dict[str, Any]) -> str:
 def cmd_export_markdown(args: argparse.Namespace) -> int:
     root = resolve_root(args.root)
     data = read_schema(root)
-    sys.stdout.write(render_markdown_story(data))
+    operations = read_operation_records(root, data)
+    sys.stdout.write(render_markdown_story(data, operations))
     return 0
 
 
@@ -1311,6 +1802,15 @@ def check_registered_records(root: Path, data: dict[str, Any], errors: list[str]
                     errors.append(f"revision {rid} manifest is not marked generated_by=fileorg")
                 if manifest_data.get("entity_id") != rid:
                     errors.append(f"revision {rid} manifest entity_id mismatch")
+                expected_manifest = build_manifest(root, data, revision)
+                manifest_content = dict(manifest_data)
+                expected_content = dict(expected_manifest)
+                manifest_content.pop("generated_at", None)
+                expected_content.pop("generated_at", None)
+                if manifest_content != expected_content:
+                    errors.append(
+                        f"revision {rid} manifest content does not match organize.schema"
+                    )
         for slot, rel in revision.get("slots", {}).items():
             link = work / slot
             target = root / rel
@@ -1393,6 +1893,7 @@ def cmd_deprecated_create(args: argparse.Namespace) -> int:
 
 def cmd_legacy_v1_create(args: argparse.Namespace) -> int:
     root = resolve_root(args.root)
+    validate_narrative_scalar("legacy description", args.description)
     for label, value in (
         ("kind", args.kind),
         ("epic", args.epic),
@@ -1624,10 +2125,11 @@ def main(argv: list[str] | None = None) -> int:
         cmd_deprecated_create,
     }
     try:
-        if args.func in mutating_commands:
-            with fileorg_lock(resolve_root(args.root)):
-                return args.func(args)
-        return args.func(args)
+        with fileorg_lock(
+            resolve_root(args.root),
+            exclusive=args.func in mutating_commands,
+        ):
+            return args.func(args)
     except FileorgError as exc:
         print(f"ERROR: {exc}", file=sys.stderr)
         return 2

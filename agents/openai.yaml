@@ -1,4 +1,4 @@
 interface:
   display_name: "File Organize"
   short_description: "Work-first project path governance"
-  default_prompt: "Use $file-organize to create one work revision with explicit action, required slots, and JSON output, query existing work paths once instead of looping by slot, attach taskmaster during creation when needed, and export its Why/Action/Result story."
+  default_prompt: "Use $file-organize to create one work revision with explicit action, required slots, and JSON output, query paths once, attach taskmaster during creation when needed, and export its chronological operation timeline plus current Why/Action/Result state."
