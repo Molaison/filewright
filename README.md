@@ -1,18 +1,73 @@
-# file-organize
+# Filewright
 
-本 skill 的维护入口已统一到
-[Molaison/agent-skills 的 skills/file-organize](https://github.com/Molaison/agent-skills/tree/main/skills/file-organize)。
+Filewright is a local CLI (`fileorg`) and agent skill (`file-organize`) for
+researchers and coding agents who need to find and compare experiment outputs.
+Instead of searching date-stamped folders or keeping a separate path
+spreadsheet, record the question and method once, then open each revision's
+raw outputs and analysis from one directory.
 
-后续修复、文档和测试都在统一仓库维护。此仓库保留原源码、提交历史和已有引用，
-便于旧 checkout 继续使用与回溯；请勿在两个仓库分别维护同一份 skill。
+Start with the [quickstart](#quickstart). If you use an agent, see
+[SKILL.md](SKILL.md).
 
-## 安装与迁移
+## Install
 
-- 新安装请使用 [agent-skills 安装说明](https://github.com/Molaison/agent-skills#安装入口)。
-- 已有安装先保留本地修改，再将入口切换到 `agent-skills/skills/file-organize`。
-- 不要同时加载旧副本和统一仓库副本；安装脚本不会覆盖已有目录或无关 symlink。
-- 实际机器上的依赖、运行任务和旧路径需要单独核对；本次文档更新没有修改它们。
+From this checkout, on Unix with Python 3.9+ and a filesystem that supports
+symlinks and file locks:
 
-本次核验的旧源码 HEAD：[`e4ca227483836ea8ae9e4e635be470dfc69a3b1c`](https://github.com/Molaison/file-organize/commit/e4ca227483836ea8ae9e4e635be470dfc69a3b1c)。
-源码对应关系、保留的历史和测试范围见
-[2026-10-01 整合验收](https://github.com/Molaison/agent-skills/blob/main/migration/consolidation-2026-10-01.md)。
+```sh
+python3 -m venv .venv
+. .venv/bin/activate
+python -m pip install .
+```
+
+This installs `fileorg`. Without installing, use
+`python3 /path/to/filewright/scripts/fileorg.py` in place of `fileorg`.
+To use the skill, place this checkout under the name `file-organize` in your
+agent's local skills directory, or load [SKILL.md](SKILL.md) from this checkout.
+
+## Quickstart
+
+A paired sensor reading is 20.1; its reference is 20.0. Record why you're
+collecting this pair, put the CSV in the raw-output slot, and find the revision
+again by searching for its method.
+
+```sh
+project=$(mktemp -d)
+(
+  set -e
+  cd "$project"
+  fileorg init
+  goal=$(fileorg purpose create calibration --title "Compare sensor readings")
+  method=$(fileorg attempt create "$goal" baseline --hypothesis "A reference sensor reveals drift")
+  rev=$(fileorg revision create "$method" paired --slot runs --slot analysis)
+  printf 'sensor,reference\n20.1,20.0\n' > "work/$rev/runs/readings.csv"
+  fileorg query drift
+  cat "runs/$rev/readings.csv"
+  fileorg check --strict
+)
+```
+
+Observed output (the query prints the revision ID and its work path):
+
+```text
+Initialized organize.schema
+001_calibration/01_baseline/01_paired	work/001_calibration/01_baseline/01_paired
+sensor,reference
+20.1,20.0
+OK
+```
+
+The CSV was written through `work/$rev/runs` and read from its canonical
+location. Put derived measurements in `work/$rev/analysis` as they become
+available.
+
+For another comparison using the same method, create a new revision. For the
+same revision with a new artifact role, run
+`fileorg revision add-slot "$rev" --slot logs`.
+
+## Scope
+
+Filewright searches the current project's records, not filenames or file
+contents. It checks the managed paths and manifests, not the results inside
+them. It does not submit jobs, manage tasks, or import legacy project indexes.
+See the [layout guide](references/schema.md) for the slot names and paths.

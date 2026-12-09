@@ -1,225 +1,38 @@
 ---
 name: file-organize
-description: >-
-  Use when creating, choosing, moving, adopting, archiving, validating, or
-  writing project paths for configs, runs, analysis, logs, scratch work,
-  publishable results, manifests, taskmaster work, batch jobs, scheduler logs,
-  remote execution outputs, or any project with organize.schema / fileorg rules.
+description: Organize retained experiment artifacts by goal, strategy, revision, and role. Use to allocate artifact slots or find earlier work in a Filewright project.
 ---
 
-# File Organization
+# Filewright
 
-Use the bundled CLI as the only allocator for managed project paths. The model is
-low-freedom:
+Use `fileorg` for the managed hierarchy **purpose → attempt → revision → slot**:
+the goal, strategy, independently reviewable work, and artifact role. Do not
+create, rename, or move managed directories by hand or edit their manifests.
 
-```text
-purpose -> attempt -> revision -> slot
-```
+1. **Choose the project.** Run from its root or pass `fileorg --root DIR`
+   before the command. Use `fileorg init` at the concrete project root before
+   the first retained output. It does not migrate existing layouts. Skip
+   Filewright for a disposable probe or a routine edit at a known path.
+2. **Reuse before allocating.** If the location is unknown, run
+   `fileorg query KEYWORD --format json`. Query matches revision records, not
+   artifact names or contents. Use an existing purpose for the same goal and
+   an existing attempt for the same strategy. If either is genuinely new, use
+   `purpose create` or `attempt create` and keep the printed ID.
+3. **Allocate only the roles you need.** Run
+   `fileorg revision create ATTEMPT_ID SLUG --slot ROLE`, with an unnumbered
+   slug. Repeat `--slot` for additional roles. Name the concrete reason and
+   action with `--reason` and `--action`. Use `--format json` to get the ID,
+   work view, manifest and slot paths in one receipt. If only the artifact
+   role is new, use `fileorg revision add-slot REVISION_ID --slot ROLE`.
+4. **Keep retries with the original work.** Reuse the revision while
+   finishing, repairing, or retrying the same experiment. Read the
+   [reuse rules](references/reuse-boundaries.md#production-runs) before
+   allocating slots for a production run or changing an existing batch.
+5. **Write through the work view.** Put raw outputs in `runs`, derived
+   measurements in `analysis`, and diagnostics in `logs`. Run
+   `fileorg check --strict` after changing the managed hierarchy. It checks
+   paths and manifests, not experiment results.
 
-- `purpose`: stable goal, not a version label.
-- `attempt`: one strategy for that goal.
-- `revision`: one trial/debug/fix/aggregate/publish step inside the strategy.
-- `slot`: fixed file class: `inputs`, `config`, `runs`, `analysis`, `logs`, `scratch`, `publish`.
-
-`manifest.json` is always a CLI-generated manifest. Agents must not hand-write it.
-
-## Hard Rules
-
-1. Do not `mkdir`, move, or write new managed paths by hand under `inputs/`,
-   `config/`, `runs/`, `analysis/`, `logs/`, `scratch/`, `publish/`, or `work/`.
-2. Do not invent top-level result roots such as `outputs/`, `benchmark_outputs/`,
-   `clean_results/`, `manifests/`, or `tmp/` for new work.
-3. Do not put dates, job IDs, jobsets, retries, or status stories in path names.
-   Put them in CLI fields/status/taskmaster logs.
-4. If no suitable purpose/attempt/revision exists, create one with the CLI. Do
-   not create `misc`, `new_outputs`, or fallback directories.
-5. For multi-step work, create taskmaster first and attach its `.codex-tasks/...`
-   directory in the same `revision create` call.
-6. Run `fileorg check --strict` after managed path changes and before reporting completion.
-7. Never loop over slots with repeated `path --slot` calls. Query all registered
-   slots, or repeat `--slot` values in one read-only call.
-8. Keep all narrative CLI values on one line. The CLI rejects CR/LF in titles,
-   descriptions, hypotheses, reasons, actions, and results.
-
-## Required Workflow
-
-Resolve `scripts/fileorg.py` relative to this skill directory.
-
-```bash
-CLI=/absolute/path/to/file-organize/scripts/fileorg.py
-python "$CLI" --root /project init
-```
-
-Create a purpose and attempt only when no suitable records already exist. Number
-prefixes are assigned by the CLI:
-
-```bash
-purpose=$(python "$CLI" --root /project purpose create final_evidence \
-  --title "Final manuscript evidence")
-attempt=$(python "$CLI" --root /project attempt create "$purpose" linkage_cst_relax \
-  --hypothesis "Use Rosetta constraints to preserve linkage geometry")
-```
-
-Allocate one logical work revision in one call. Declare only the slots this work
-will actually use; `reason` is Why and `action` is a short human description of
-how the work will be done:
-
-```bash
-work_json=$(python "$CLI" --root /project revision create "$attempt" initial_trial \
-  --type trial \
-  --reason "Test whether linkage constraints preserve geometry" \
-  --action "Run constrained relaxation" \
-  --slot config --slot runs --slot logs \
-  --format json)
-```
-
-The command prints one JSON object containing the revision ID, work path,
-manifest path, and every selected slot path. Work, manifest, and slot entries
-each expose `relative_path` and `absolute_path`. Use those paths directly; do
-not follow creation with repeated `path` calls.
-
-The CLI creates only the selected canonical slot directories and links them in
-the work view:
-
-```text
-work/<purpose>/<attempt>/<revision>/
-  manifest.json     # generated by fileorg only
-  README.md         # generated by fileorg
-  config -> ../../../config/...
-  runs -> ../../../runs/...
-  logs -> ../../../logs/...
-```
-
-## Query Existing Work
-
-For an existing revision, omit `--slot` to return every registered slot in one
-JSON response. Each slot and the work view include relative and absolute paths:
-
-```bash
-paths_json=$(python "$CLI" --root /project path REVISION_ID)
-```
-
-To query a subset, repeat `--slot` in that same call:
-
-```bash
-paths_json=$(python "$CLI" --root /project path REVISION_ID \
-  --slot runs --slot analysis --slot logs)
-```
-
-If any requested slot is unregistered or its directory is missing, the entire
-query fails without partial output. A single `path --slot runs` call still
-prints one absolute path for compatibility only. Do not use that form in a
-per-slot loop. Path queries are read-only and never change taskmaster status.
-
-## Taskmaster Coupling
-
-Use taskmaster for any work that needs 3+ ordered steps or recovery artifacts.
-After taskmaster has created its truth files, attach them during work creation:
-
-```bash
-work_json=$(python "$CLI" --root /project revision create "$attempt" initial_trial \
-  --type trial \
-  --reason "Produce the benchmark evidence tracked by taskmaster" \
-  --action "Run and analyze the benchmark" \
-  --slot runs --slot analysis --slot logs \
-  --task-dir .codex-tasks/20260630-my-task --shape single \
-  --format json)
-```
-
-The CLI records detected taskmaster truth files (`SPEC.md`, `TODO.csv`,
-`PROGRESS.md`, `EPIC.md`, `SUBTASKS.csv`, batch files) in the generated
-`manifest.json`. It validates the active truth before allocating any revision
-paths. Shape detection mirrors taskmaster: `EPIC.md` wins; otherwise a
-`SPEC.md` `**Shape**` value wins; otherwise `batch/BATCH.md` means Batch; the
-default is `single-full`. Requested `single` accepts detected `single-full` or
-legacy `single`; other requested shapes must match exactly. Single and Batch
-require `TODO.csv`; Epic requires `SUBTASKS.csv`. The active CSV header must
-have unique, non-empty columns including `id`, `status`, and either `task` or
-`title`. Missing, unreadable, malformed, or wrong-shape truth aborts without
-leaving revision paths or schema state. The active truth may be an internal
-symlink, but its strict resolved target must remain inside the resolved task
-directory; broken or escaping links fail. Other recognized truth files remain
-recorded, while generated `STORY.md` remains excluded. Use standalone
-`taskmaster attach` only when attaching an already existing revision.
-
-Keep detailed execution facts in taskmaster with one `tm record` call per
-meaningful attempt, then generate its human-readable task narrative with
-`tm story --output STORY.md`. `STORY.md` is a derived view and is deliberately
-excluded from file-organize `truth_files`; file-organize continues to own only
-the physical work timeline and taskmaster attachment pointer.
-
-## Status and Strategy Changes
-
-When a strategy fails, keep it visible and start a new attempt:
-
-```bash
-python "$CLI" --root /project status "$attempt" --status abandoned \
-  --reason "DeclareBond cannot preserve nonstandard linkage geometry"
-new_attempt=$(python "$CLI" --root /project attempt create "$purpose" linkage_bonded_relax \
-  --hypothesis "Use explicit bonded topology instead of constraints")
-```
-
-For debug/fix steps inside one attempt, create new revisions:
-
-```bash
-work_json=$(python "$CLI" --root /project revision create "$attempt" debug_atom_names \
-  --type debug \
-  --reason "First trial failed because atom names did not match" \
-  --action "Correct atom names and rerun" \
-  --slot config --slot runs --slot logs \
-  --format json)
-```
-
-When a revision has an observed outcome, record the explicit result rather than
-inferring it from status or prose:
-
-```bash
-python "$CLI" --root /project status REVISION_ID --status accepted \
-  --reason "Output validation passed" \
-  --result "Constraint geometry passed all validation checks"
-```
-
-Until `--result` is supplied, the schema and Markdown story keep the result as
-not recorded.
-
-## Legacy Adoption
-
-Do not move legacy trees ad hoc. Register them into a revision slot:
-
-```bash
-python "$CLI" --root /project adopt data/legacy_result --as REVISION_ID \
-  --slot analysis --mode link --name legacy_result --reason "legacy import"
-```
-
-Use `--mode link` by default. Use `copy` or `move` only when explicitly intended.
-
-## Validation
-
-```bash
-python "$CLI" --root /project check --strict
-```
-
-Strict check detects missing manifests, broken work links, unmanaged managed-slot
-revision directories, forbidden top-level result roots, and root scheduler
-`*.out` logs.
-
-Render the JSON schema truth as a chronological Why / Action / Result story on
-stdout when a human-readable review is needed:
-
-```bash
-python "$CLI" --root /project export markdown
-```
-
-The export reads the append-only operation history from `organize.schema` or its
-compact JSONL sidecar. Its Timeline preserves goal, attempt, and work creation;
-status transitions with reasons and results; taskmaster attachment; adoption;
-and parent-revision lineage in operation-ID order. Low-level init/materialize
-events are omitted. A hierarchical current-state snapshot follows the Timeline.
-Legacy text is safely single-lined and Markdown/HTML-escaped; common Bearer and
-named credential values are replaced with `[REDACTED]`. Do not maintain a
-separate hand-written story as project truth.
-
-## Reference
-
-Read `references/schema.md` when editing the CLI, debugging schema checks, or
-needing exact JSON semantics.
+Use `fileorg --help` to see the commands. If `fileorg` is not on PATH, run
+`python3` with the bundled `scripts/fileorg.py` as the entrypoint. See the
+[worked example](README.md#quickstart) and [slot guide](references/schema.md).

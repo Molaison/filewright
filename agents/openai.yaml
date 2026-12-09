@@ -1,4 +1,4 @@
 interface:
-  display_name: "File Organize"
-  short_description: "Work-first project path governance"
-  default_prompt: "Use $file-organize to create one work revision with explicit action, required slots, and JSON output, query paths once, attach taskmaster during creation when needed, and export its chronological operation timeline plus current Why/Action/Result state."
+  display_name: "Filewright"
+  short_description: "Organize and find experiment artifacts by revision"
+  default_prompt: "Use $file-organize to locate an existing revision or allocate slots for a new experiment with fileorg."
