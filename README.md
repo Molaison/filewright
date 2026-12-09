@@ -9,6 +9,18 @@ raw outputs and analysis from one directory.
 Start with the [quickstart](#quickstart). If you use an agent, see
 [SKILL.md](SKILL.md).
 
+## Run the handoff demo
+
+```sh
+python3 examples/demo.py
+```
+
+No installation is needed. The demo creates two paths for experiments that
+both have a file named `readings.csv`. It searches for the drift hypothesis,
+checks it returned exactly one revision, then reads and verifies that revision's
+CSV. A strict check validates the managed paths. The data are synthetic; the
+demo only writes to a temporary directory.
+
 ## Install
 
 From this checkout, on Unix with Python 3.9+ and a filesystem that supports
